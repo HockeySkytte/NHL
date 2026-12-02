@@ -343,6 +343,9 @@ async fn api_team_schedule(
                 .map(|s| s.to_string());
             games_out.push(json!({
                 "date": date,
+                // Raw puck-drop instant (UTC); the schedule UI renders it in the
+                // viewer's own time zone while `date` keeps the official game date.
+                "startTimeUTC": ci_get(obj, "startTimeUTC").cloned(),
                 "home": home,
                 "away": away,
                 "opponent": opp,

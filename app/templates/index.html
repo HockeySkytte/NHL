@@ -37,6 +37,7 @@
   .schedule-table th{ position:sticky; top:0; background:#0f1522; text-align:left; font-size:12px; text-transform:uppercase; letter-spacing:.8px; padding:10px 10px; color:var(--text-dim); font-weight:900; border-bottom:1px solid #222b37; }
   .schedule-table td{ padding:10px 10px; border-bottom:1px solid #1a2230; vertical-align:middle; }
   .schedule-table td.num{ text-align:right; font-variant-numeric: tabular-nums; }
+  .schedule-table .row-time{ display:block; font-size:12px; font-weight:800; opacity:.85; font-variant-numeric: tabular-nums; margin-top:2px; }
   .schedule-table a{ color:inherit; text-decoration:none; font-weight:800; }
   .schedule-table a:hover{ text-decoration:underline; }
   .schedule-table tbody tr{ cursor:pointer; }
@@ -46,6 +47,8 @@
   @media (max-width: 980px){
     .schedule-grid-root{ display:none; }
     .schedule-table-root{ display:block; }
+    .schedule-table th, .schedule-table td{ padding:9px 7px; }
+    .schedule-table .chip{ padding:4px 7px; font-size:11px; }
     #monthControls{ gap:.4rem !important; }
     #monthControls .month-title-btn{ font-size:20px; padding:6px 30px; }
     #monthControls .month-title-btn .chev{ right:6px; width:14px; height:14px; }
@@ -92,6 +95,62 @@ let monthMeta = []; // [{key, year, month, label}]
 let currentMonthIndex = 0;
 let __monthMenuDocHandler = null;
 
+// --- Viewer time zone -----------------------------------------------------
+// The API sends the NHL's official game date plus the puck-drop instant in UTC.
+// Everything on this page is rendered in the *viewer's* time zone, so a 19:00 ET
+// face-off appears at 01:00 the next day for a European visitor and stays on the
+// same evening for a visitor in North America.
+function parseLocalDateOnly(value){
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(value || ''));
+  if(!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return isNaN(d) ? null : d;
+}
+
+function gameHasStartTime(g){
+  const raw = g && g.startTimeUTC ? String(g.startTimeUTC) : '';
+  return /\dT\d{1,2}:\d{2}/.test(raw);
+}
+
+// Date (with time when known) of a game in the viewer's time zone.
+function gameLocalDate(g){
+  if(!g) return null;
+  if(gameHasStartTime(g)){
+    const d = new Date(String(g.startTimeUTC));
+    if(!isNaN(d)) return d;
+  }
+  return parseLocalDateOnly(g.date) || parseLocalDateOnly(g.startTimeUTC);
+}
+
+function gameIsFinal(g){
+  const status = String((g && g.status) || '').toUpperCase();
+  return status.includes('FINAL') || status === 'OFF';
+}
+
+function gameIsLive(g){
+  const status = String((g && g.status) || '').toUpperCase();
+  return status === 'LIVE' || status === 'CRIT';
+}
+
+// Local start time for games that have not finished yet (empty for finals and
+// for games already in progress, where the status chip is more useful).
+function fmtLocalTime(g){
+  if(!g || gameIsFinal(g) || gameIsLive(g) || !gameHasStartTime(g)) return '';
+  const d = gameLocalDate(g);
+  if(!d) return '';
+  try{ return d.toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }); }
+  catch(_){ return ''; }
+}
+
+function localTimezoneLabel(){
+  try{
+    const part = new Intl.DateTimeFormat(undefined, { timeZoneName:'short' })
+      .formatToParts(new Date())
+      .find(p => p.type === 'timeZoneName');
+    return part ? part.value : '';
+  }catch(_){ return ''; }
+}
+
 function getScheduleSelectedSeasons(){
   const selected = (typeof window.getSelectedSeasonValues === 'function')
     ? window.getSelectedSeasonValues()
@@ -136,7 +195,9 @@ function buildMonthMeta(selectedSeasons=[]){
   const set = new Set();
   monthMeta = [];
   currentFilteredGames.forEach(g=>{
-    if(!g.date) return; const d = new Date(g.date); if(isNaN(d)) return; const key = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');
+    const d = gameLocalDate(g);
+    if(!d) return;
+    const key = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');
     if(!set.has(key)){
       set.add(key);
       monthMeta.push({key, year:d.getFullYear(), month:d.getMonth(), label: d.toLocaleString('default',{month:'long'})+ ' '+ d.getFullYear()});
@@ -279,7 +340,10 @@ function buildMonth(year, month, games, team){
     const isHome = g.is_home;
     const tileColor = isHome? light : dark;
     const label = isHome? 'vs ' + opp : 'at ' + opp;
-    const status = g.status || '';
+    const status = String(g.status || '').trim();
+    // Upcoming games show their real puck-drop time in the viewer's time zone.
+    const timeLabel = fmtLocalTime(g);
+    const chipLabel = timeLabel || status;
     // Score / outcome
     let scoreLine='';
   const statusUp = (g.status||'').toUpperCase();
@@ -306,7 +370,7 @@ function buildMonth(year, month, games, team){
       <div class="game-date">${day}</div>
       <div class="matchup">${label}</div>
       ${scoreLine?`<div class="score-line">${scoreLine}</div>`:''}
-      <div class="status-chip">${status}</div>
+      <div class="status-chip">${chipLabel}</div>
     </a>`;
   }
   html+='</div></div>';
@@ -352,12 +416,13 @@ function buildMonthTable(games, team){
       score = `${outcome} ${teamScore}-${oppScore}`.trim();
     }
     const label = isHome? `vs ${opp}` : `at ${opp}`;
+    const timeLabel = fmtLocalTime(g);
     const bg = isHome? homeColor : awayColor;
     const fg = isLight(bg)? '#081018' : '#f1f5f9';
     const gameLink = `/game/${g.id}`;
     return `
       <tr class="schedule-row" data-href="${gameLink}" tabindex="0" style="background:${bg}; color:${fg};">
-        <td>${d && !isNaN(d) ? fmt(d) : ''}</td>
+        <td>${d && !isNaN(d) ? fmt(d) : ''}${timeLabel ? `<span class="row-time">${timeLabel}</span>` : ''}</td>
         <td>${label}</td>
         <td><span class="chip">${status || '—'}</span></td>
         <td class="num">${score || '—'}</td>
@@ -369,10 +434,10 @@ function buildMonthTable(games, team){
       <table class="schedule-table">
         <thead>
           <tr>
-            <th style="width:120px;">Date</th>
+            <th style="width:118px;">Date</th>
             <th>Matchup</th>
-            <th style="width:130px;">Status</th>
-            <th style="width:110px; text-align:right;">Result</th>
+            <th style="width:118px;">Status</th>
+            <th style="width:96px; text-align:right;">Result</th>
           </tr>
         </thead>
         <tbody>${body || ''}</tbody>
@@ -392,7 +457,7 @@ function renderCurrentMonth(team){
     return;
   }
   const meta = monthMeta[currentMonthIndex];
-  const games = currentFilteredGames.map(g=>{ const d=new Date(g.date); return {...g, _dateObj:d}; }).filter(g=> g._dateObj.getFullYear()==meta.year && g._dateObj.getMonth()==meta.month);
+  const games = currentFilteredGames.map(g=>{ const d=gameLocalDate(g); return {...g, _dateObj:d}; }).filter(g=> g._dateObj && g._dateObj.getFullYear()==meta.year && g._dateObj.getMonth()==meta.month);
   if(scheduleGridRoot) scheduleGridRoot.innerHTML = buildMonth(meta.year, meta.month, games, team);
   if(scheduleTableRoot) scheduleTableRoot.innerHTML = buildMonthTable(games, team);
   renderLegend(team);
@@ -429,8 +494,13 @@ function renderLegend(team){
   const base = teamRow?teamRow.Color:'#1d2735';
   const light = lightenDarken(base, isLight(base)?0.6:1.6);
   const dark = lightenDarken(base, isLight(base)?0.35:0.8);
+  const tz = localTimezoneLabel();
+  const tzNote = tz
+    ? `<span style="display:inline-flex; align-items:center; gap:8px; opacity:.85;">Dates and times in your local time zone (${tz})</span>`
+    : '<span style="display:inline-flex; align-items:center; gap:8px; opacity:.85;">Dates and times in your local time zone</span>';
   el.innerHTML = `<span style="display:inline-flex; align-items:center; gap:8px;"><span style="width:22px;height:22px;border-radius:6px;background:${light};border:1px solid rgba(255,255,255,.15);"></span>Home</span>
-  <span style="display:inline-flex; align-items:center; gap:8px;"><span style="width:22px;height:22px;border-radius:6px;background:${dark};border:1px solid rgba(255,255,255,.15);"></span>Away</span>`;
+  <span style="display:inline-flex; align-items:center; gap:8px;"><span style="width:22px;height:22px;border-radius:6px;background:${dark};border:1px solid rgba(255,255,255,.15);"></span>Away</span>
+  ${tzNote}`;
 }
 
 // Global init handles theme and data population; ensure schedule loads after meta.

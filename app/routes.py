@@ -19699,6 +19699,9 @@ def api_team_schedule(team_code: str, season: int):
         last_period_type = (g.get('gameOutcome') or {}).get('lastPeriodType') or (g.get('periodDescriptor') or {}).get('periodType')
         games_out.append({
             'date': dt.isoformat() if dt else game_date,
+            # Raw puck-drop instant (UTC). The schedule UI converts this to the
+            # viewer's own time zone; `date` stays the NHL's official game date.
+            'startTimeUTC': g.get('startTimeUTC'),
             'home': home,
             'away': away,
             'opponent': opp,

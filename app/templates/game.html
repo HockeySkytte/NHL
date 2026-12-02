@@ -388,7 +388,18 @@ function buildHeader(){
   headerInitialized=true; if(!boxscoreData) return;
   const away = boxscoreData.awayTeam||{}; const home = boxscoreData.homeTeam||{};
   const gameDate = boxscoreData.gameDate || boxscoreData.startTimeUTC || '';
-  let dateStr=''; try { dateStr = new Date(gameDate + (gameDate.includes('T')?'':'T00:00:00Z')).toLocaleDateString(undefined,{weekday:'short', month:'short', day:'numeric', year:'numeric'});} catch(e){ dateStr = gameDate; }
+  const startIso = boxscoreData.startTimeUTC || '';
+  let dateStr='';
+  try {
+    const startLocal = startIso ? new Date(startIso) : null;
+    if(startLocal && !isNaN(startLocal)){
+      // Viewer's local time zone, matching the schedule page.
+      dateStr = startLocal.toLocaleDateString(undefined,{weekday:'short', month:'short', day:'numeric', year:'numeric'})
+        + ' · ' + startLocal.toLocaleTimeString(undefined,{hour:'2-digit', minute:'2-digit'});
+    }else{
+      dateStr = new Date(gameDate + (gameDate.includes('T')?'':'T00:00:00Z')).toLocaleDateString(undefined,{weekday:'short', month:'short', day:'numeric', year:'numeric'});
+    }
+  } catch(e){ dateStr = gameDate; }
   const title = `${dateStr} - ${(away.placeName?.default||away.abbrev||'Away')} at ${(home.placeName?.default||home.abbrev||'Home')}`;
   document.getElementById('gameTitle').textContent = title;
   const stateRaw = (boxscoreData.gameState||'').toUpperCase();

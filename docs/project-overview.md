@@ -122,6 +122,12 @@ This section is the quickest way to map a visible feature to the code that drive
 - Purpose:
   - Browse games, schedules, and completed results.
   - Link into per-game detail pages.
+- Time zones:
+  - The API returns the NHL's official game date (`date`) plus the puck-drop
+    instant in UTC (`startTimeUTC`).
+  - The page converts both to the viewer's own time zone in JavaScript, so the
+    calendar day, the table date, and the start time of upcoming games always
+    match the browser's clock. Never pre-convert these server side.
 
 ### Live games
 
