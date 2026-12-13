@@ -314,3 +314,177 @@ def test_get_engine_requires_the_moncton_url(monkeypatch):
 
     with pytest.raises(RuntimeError, match='DATABASE_MONCTON_URL'):
         G._get_engine()
+
+
+# ── missing Hockey-Statistics game_id handling ───────────────────────────────
+
+def _matched_row(**overrides):
+    base = {
+        'season': '20262027',
+        'game_id': 2026020001,
+        'source_game_id': 209559,
+        'date': '2026-10-08',
+        'game_date': '2026-10-08',
+        'player_id': 8478402,
+        'playerid': 101,
+        'matched_player_name': 'Connor McDavid',
+        'source_player_name': 'Connor McDavid',
+        'team': 'EDM',
+        'team_norm': 'edm',
+        'opponent': 'VAN',
+        'position': 'F',
+        'side': 'home',
+        'games_in_window': 41,
+        'rookie_factor': 0.0,
+        'poss_value': 0.1,
+        'off_the_puck': 0.2,
+        'gax': 0.3,
+        'goalie_gsax': 0.0,
+        'rookie_F': 0.0,
+        'rookie_D': 0.0,
+        'rookie_G': 0.0,
+        'raw_poss_value': 0.1,
+        'raw_off_the_puck': 0.2,
+        'raw_gax': 0.3,
+        'raw_goalie_gsax': 0.0,
+        'raw_rookie_F': 0.0,
+        'raw_rookie_D': 0.0,
+        'raw_rookie_G': 0.0,
+        'raw_projected_value': 0.5,
+        'projected_value': 0.5,
+        'match_type': 'exact_name_team_position',
+    }
+    base.update(overrides)
+    return base
+
+
+def test_prepare_export_df_skips_games_missing_from_hs_game_data(capsys):
+    """Moncton can contain games not yet ingested into HS game_data; skip them
+    instead of failing the entire daily projections export."""
+    matched = pd.DataFrame([
+        # Existing HS game: player 1 has game_id, player 2 inherits it via source_game_id
+        _matched_row(player_id=1, playerid=11, game_id=2026020001, source_game_id=209559),
+        _matched_row(
+            player_id=2,
+            playerid=12,
+            game_id=None,
+            source_game_id=209559,
+            match_type='season_exact_name',
+        ),
+        # Un-ingested HS game: players matched via season players table, no game_id
+        _matched_row(
+            player_id=1,
+            playerid=11,
+            game_id=None,
+            source_game_id=209999,
+            date='2026-10-22',
+            game_date='2026-10-22',
+            match_type='season_exact_name',
+        ),
+    ])
+    hs_lookup = pd.DataFrame([
+        {'season': '20262027', 'game_date': '2026-10-08', 'team_norm': 'edm'},
+    ])
+
+    out = E.prepare_export_df(matched, {'window_games': 41}, 'preseason_updating', hs_lookup=hs_lookup)
+
+    assert len(out) == 2
+    assert set(out['game_id']) == {2026020001}
+    assert set(out['player_id']) == {1, 2}
+    captured = capsys.readouterr().out
+    assert 'Skipping 1 rows across 1 Moncton game(s)' in captured
+    assert '2026-10-22' in captured
+
+
+def test_prepare_export_df_fails_if_missing_game_id_exists_in_hs_lookup():
+    """If HS game_data actually has the (season, date, team) yet game_id is
+    still missing, fail loudly instead of silently dropping the game."""
+    matched = pd.DataFrame([
+        _matched_row(player_id=1, playerid=11, game_id=2026020001, source_game_id=209559),
+        _matched_row(
+            player_id=2,
+            playerid=12,
+            game_id=None,
+            source_game_id=209560,
+            date='2026-10-09',
+            game_date='2026-10-09',
+            team='TOR',
+            team_norm='tor',
+            match_type='season_exact_name',
+        ),
+    ])
+    hs_lookup = pd.DataFrame([
+        {'season': '20262027', 'game_date': '2026-10-08', 'team_norm': 'edm'},
+        {'season': '20262027', 'game_date': '2026-10-09', 'team_norm': 'tor'},
+    ])
+
+    with pytest.raises(RuntimeError, match='despite matching games existing in Hockey-Statistics game_data'):
+        E.prepare_export_df(matched, {'window_games': 41}, 'preseason_updating', hs_lookup=hs_lookup)
+
+
+def test_prepare_export_df_fails_on_conflicting_game_ids_for_same_source_game():
+    matched = pd.DataFrame([
+        _matched_row(player_id=1, playerid=11, game_id=2026020001, source_game_id=209559),
+        _matched_row(player_id=2, playerid=12, game_id=2026020002, source_game_id=209559),
+    ])
+
+    with pytest.raises(RuntimeError, match='Conflicting Hockey-Statistics game_id mappings'):
+        E.prepare_export_df(matched, {'window_games': 41}, 'preseason_updating')
+
+
+def test_prepare_export_df_fails_when_no_exportable_rows_remain():
+    matched = pd.DataFrame([
+        _matched_row(
+            player_id=1,
+            playerid=11,
+            game_id=None,
+            source_game_id=209999,
+            date='2026-10-22',
+            game_date='2026-10-22',
+        ),
+    ])
+    hs_lookup = pd.DataFrame([
+        {'season': '20262027', 'game_date': '2026-10-08', 'team_norm': 'edm'},
+    ])
+
+    with pytest.raises(RuntimeError, match='No exportable rows remain'):
+        E.prepare_export_df(matched, {'window_games': 41}, 'preseason_updating', hs_lookup=hs_lookup)
+
+
+def test_season_roster_matches_never_assign_game_id_from_another_date():
+    """A player with only 1 game in hs_lookup must not stamp that game's
+    game_id onto a Moncton game played on a different date."""
+    matched = pd.DataFrame([
+        {
+            'season': '20262027',
+            'game_id': pd.NA,
+            'source_game_id': 210084,
+            'game_date': '2026-12-12',
+            'team_norm': 'sea',
+            'position_group': 'F',
+            'player_name_norm': 'jordan eberle',
+            'initial_last_key': 'j eberle',
+            'player_id': pd.NA,
+            'player': pd.NA,
+            'match_type': None,
+        },
+    ])
+    hs_lookup = pd.DataFrame([
+        {
+            'season': '20262027',
+            'game_id': 2026020509,
+            'game_date': '2026-12-10',
+            'player_id': 8474586,
+            'player': 'J. Eberle',
+            'team': 'SEA',
+            'team_norm': 'sea',
+            'position_group': 'F',
+            'player_name_norm': 'j eberle',
+        },
+    ])
+
+    E.apply_season_roster_matches(matched, hs_lookup)
+
+    assert matched.loc[0, 'player_id'] == 8474586
+    assert matched.loc[0, 'match_type'] == 'season_team_position_initial_last'
+    assert pd.isna(matched.loc[0, 'game_id'])

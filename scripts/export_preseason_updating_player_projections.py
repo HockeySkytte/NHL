@@ -471,10 +471,13 @@ def apply_players_table_matches(matched: pd.DataFrame, players_lookup: pd.DataFr
 
 
 def apply_season_roster_matches(matched: pd.DataFrame, hs_lookup: pd.DataFrame) -> None:
+    # Season-level roster lookups match without game_date, so they must only
+    # populate player identity (never game_id — otherwise a player with only
+    # one game in hs_lookup stamps that game's game_id onto other dates).
     season_exact_lookup = build_unique_lookup(
         hs_lookup,
         ["season", "team_norm", "player_name_norm", "position_group"],
-    )
+    ).drop(columns=["game_id"])
     apply_lookup_matches(
         matched,
         season_exact_lookup,
@@ -486,7 +489,7 @@ def apply_season_roster_matches(matched: pd.DataFrame, hs_lookup: pd.DataFrame) 
     season_initial_lookup = build_unique_lookup(
         hs_with_initial,
         ["season", "team_norm", "initial_last_key", "position_group"],
-    )
+    ).drop(columns=["game_id"])
     apply_lookup_matches(
         matched,
         season_initial_lookup,
@@ -576,21 +579,93 @@ def apply_direct_game_id_matches(matched: pd.DataFrame) -> None:
         matched.at[row.Index, "game_id"] = resolved_game_id
 
 
-def prepare_export_df(matched: pd.DataFrame, artifact: dict, model_key: str) -> pd.DataFrame:
+def prepare_export_df(
+    matched: pd.DataFrame,
+    artifact: dict,
+    model_key: str,
+    hs_lookup: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     export_df = matched[matched["player_id"].notna()].copy()
-    game_lookup = (
+    resolved_games = (
         export_df[export_df["game_id"].notna()]
         .groupby(["season", "source_game_id"], as_index=False)
-        .agg(game_id=("game_id", unique_or_none))
-        .rename(columns={"game_id": "resolved_game_id"})
+        .agg(
+            resolved_game_id=("game_id", unique_or_none),
+            distinct_game_ids=("game_id", "nunique"),
+        )
     )
+    conflicting = resolved_games[resolved_games["distinct_game_ids"] > 1]
+    if not conflicting.empty:
+        sample = conflicting[["season", "source_game_id", "distinct_game_ids"]].head(5).to_dict(orient="records")
+        raise RuntimeError(
+            f"Conflicting Hockey-Statistics game_id mappings for {len(conflicting)} source game(s): {sample}"
+        )
+
+    game_lookup = resolved_games[["season", "source_game_id", "resolved_game_id"]]
     export_df = export_df.merge(game_lookup, on=["season", "source_game_id"], how="left")
     export_df["game_id"] = export_df["game_id"].fillna(export_df["resolved_game_id"])
     export_df = export_df.drop(columns=["resolved_game_id"])
 
-    missing_game_ids = export_df["game_id"].isna().sum()
-    if missing_game_ids:
-        raise RuntimeError(f"Cannot export {missing_game_ids} rows without a Hockey-Statistics game_id")
+    missing_mask = export_df["game_id"].isna()
+    if missing_mask.any():
+        missing_rows = export_df[missing_mask].copy()
+        # Moncton and Hockey-Statistics ingest games on separate schedules, so
+        # Moncton can have completed games that Hockey-Statistics game_data has
+        # not ingested yet (or missed during an earlier outage). Those rows
+        # cannot be exported because player_game_projections requires game_id,
+        # so skip them rather than aborting the entire daily update — but still
+        # fail loudly if a missing row's (season, game_date, team) actually
+        # exists in hs_lookup, since that points to a matching bug.
+        if hs_lookup is not None and not hs_lookup.empty:
+            hs_game_keys = set(
+                zip(
+                    hs_lookup["season"].astype(str),
+                    hs_lookup["game_date"].astype(str),
+                    hs_lookup["team_norm"].astype(str),
+                )
+            )
+            missing_dates = (
+                missing_rows["game_date"].astype(str)
+                if "game_date" in missing_rows.columns
+                else pd.to_datetime(missing_rows["date"], errors="coerce").dt.strftime("%Y-%m-%d").astype(str)
+            )
+            missing_teams = (
+                missing_rows["team_norm"].astype(str)
+                if "team_norm" in missing_rows.columns
+                else missing_rows["team"].apply(normalize_team).astype(str)
+            )
+            unexpected_missing = sum(
+                (str(s), d, t) in hs_game_keys
+                for s, d, t in zip(missing_rows["season"], missing_dates, missing_teams)
+            )
+            if unexpected_missing:
+                raise RuntimeError(
+                    f"Cannot export {unexpected_missing} rows without a Hockey-Statistics game_id "
+                    "despite matching games existing in Hockey-Statistics game_data"
+                )
+
+        skipped_games = int(missing_rows["source_game_id"].nunique())
+        skipped_dates = sorted(
+            pd.to_datetime(missing_rows["date"], errors="coerce")
+            .dt.strftime("%Y-%m-%d")
+            .dropna()
+            .unique()
+            .tolist()
+        )
+        date_summary = ", ".join(skipped_dates[:10])
+        if len(skipped_dates) > 10:
+            date_summary += f", ... (+{len(skipped_dates) - 10} more)"
+        print(
+            f"Skipping {len(missing_rows):,} rows across {skipped_games:,} Moncton game(s) "
+            f"not yet in Hockey-Statistics game_data (dates: {date_summary})"
+        )
+        export_df = export_df[~missing_mask].copy()
+
+    if export_df.empty:
+        raise RuntimeError(
+            "No exportable rows remain with a Hockey-Statistics game_id; "
+            "check whether Hockey-Statistics game_data has ingested games for the requested season(s)"
+        )
 
     export_df["game_id"] = export_df["game_id"].astype(int)
     export_df["source_game_id"] = export_df["source_game_id"].astype(int)
@@ -1219,7 +1294,12 @@ def main() -> None:
     apply_direct_game_id_matches(matched)
     matched["matched_player_name"] = matched["player"].fillna("")
     unmatched = matched[matched["player_id"].isna()].copy()
-    export_df = prepare_export_df(matched, artifact, model_key=DEFAULT_MODEL_KEY)
+    export_df = prepare_export_df(
+        matched,
+        artifact,
+        model_key=DEFAULT_MODEL_KEY,
+        hs_lookup=hs_lookup,
+    )
 
     print(f"Computed player-game projections: {len(projections):,}")
     print(f"Matched Hockey-Statistics player IDs: {len(export_df):,}")
