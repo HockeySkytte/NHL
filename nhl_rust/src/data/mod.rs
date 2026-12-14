@@ -13,3 +13,4 @@ pub mod rosters;
 pub mod seasonstats;
 pub mod teamseasonstats;
 pub mod teams;
+pub mod v2_models;

@@ -2405,7 +2405,7 @@ function __isProjectionSeasonAllowed(){
   const selected = (typeof window.getSelectedSeasonValues === 'function')
     ? window.getSelectedSeasonValues()
     : String(seasonSelect?.value || '').split(',').map((v)=>String(v || '').trim()).filter(Boolean);
-  return Array.isArray(selected) && selected.length === 1 && String(selected[0]) === '20252026';
+  return Array.isArray(selected) && selected.length === 1 && String(selected[0]) === '20262027';
 }
 
 function __renderProjectionKpi(enabled, pct, positionGroup){

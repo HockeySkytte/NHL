@@ -43,6 +43,19 @@ impl SbClient {
         Some(Self::new(http, url.trim_end_matches('/').to_string(), service_key))
     }
 
+    /// Client for the Moncton Supabase project hosting the isolated `v2_*`
+    /// Model 1 / Model 2 / Model 3 / NHLe tables (`SUPABASE_MONCTON_URL`).
+    pub fn from_moncton_env(http: reqwest::Client) -> Option<Self> {
+        let url = std::env::var("SUPABASE_MONCTON_URL").ok()?;
+        let service_key = std::env::var("SUPABASE_MONCTON_SERVICE_ROLE_KEY")
+            .or_else(|_| std::env::var("SUPABASE_MONCTON_SERVICE_KEY"))
+            .ok()?;
+        if url.trim().is_empty() || service_key.trim().is_empty() {
+            return None;
+        }
+        Some(Self::new(http, url.trim_end_matches('/').to_string(), service_key))
+    }
+
     pub fn new(http: reqwest::Client, url: String, service_key: String) -> Self {
         let auth_header = format!("Bearer {service_key}");
         Self {

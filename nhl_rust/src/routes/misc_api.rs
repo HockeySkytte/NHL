@@ -1304,6 +1304,7 @@ mod tests {
             http: reqwest::Client::new(),
             templates: TemplateEnv::new(&cfg).unwrap(),
             sb,
+            sb_moncton: None,
             caches: Arc::new(Caches::new()),
             teams: Arc::new(Vec::new()),
             about: Arc::new(AboutData::empty()),

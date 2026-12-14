@@ -17,6 +17,7 @@ use crate::data::odds;
 use crate::data::projections as p;
 use crate::data::rapm;
 use crate::data::rosters;
+use crate::data::v2_models;
 use crate::nhl::client::{get_json, API_WEB};
 use crate::state::AppState;
 use crate::util::dates::current_season_id;
@@ -37,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/projections/all-teams-custom", post(api_projections_all_teams_custom))
         .route("/api/projections/custom-lineups-cache", get(api_projections_custom_lineups_cache_get).post(api_projections_custom_lineups_cache_post))
         .route("/api/projections/games", get(api_projections_games))
+        .route("/api/projections/score-custom-game", post(api_projections_score_custom_game))
         .route("/api/projections/simulate-season", post(api_projections_simulate_season))
         .route("/api/projections/simulate-season-batch", post(api_projections_simulate_season_batch))
 }
@@ -103,12 +105,19 @@ fn get_cookie_header(headers: &axum::http::HeaderMap) -> Option<&str> {
 async fn api_player_projections_v2(State(state): State<AppState>) -> Response {
     let season = current_season_id(None);
     let (result, effective_season) = p::build_v2_player_projections_latest(&state, Some(season)).await;
+    let is_m3 = result
+        .first()
+        .and_then(|r| r.get("model_version"))
+        .and_then(Value::as_str)
+        .map(|s| s.starts_with("v2_model3"))
+        .unwrap_or(false);
     json_no_store(json!({
         "players": result,
         "meta": {
             "coefficients": p::EVPP_COEF.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
             "count": result.len(),
             "season": effective_season,
+            "model": if is_m3 { "v2_model3_20262027" } else { "v2_g_diff_evppsh" },
         },
     }))
 }
@@ -423,6 +432,10 @@ async fn api_skaters_player_projection_trend(
     if season <= 0 {
         return json_err(StatusCode::BAD_REQUEST, json!({"error": "invalid_season"}));
     }
+    // Primary path: Moncton Possession Model v2 per-game Model 1 trajectory!
+    if let Some(v2_trend) = v2_models::load_player_trend_v2(&state, player_id, season).await {
+        return json_no_store(v2_trend);
+    }
     let Some(sb) = state.sb.as_ref() else {
         return json_err(StatusCode::NOT_FOUND, json!({"error": "not_found"}));
     };
@@ -630,13 +643,16 @@ async fn api_projections_team_season_points(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let team = q(&params, "team", "").to_uppercase();
-    let season = season_param(&params, "season", 20252026);
+    let season = season_param(&params, "season", current_season_id(None));
     if team.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, json!({"error": "team_required"}));
     }
-    let lineups_all = lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir).await;
-    let proj_map = p::load_v2_player_projections_cached(&state, Some(season)).await;
-    let custom_lineups = custom_lineups_cache_get(&state, &season).await;
+    let (lineups_all, proj_map, custom_lineups, v2_ready) = tokio::join!(
+        lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir),
+        p::load_v2_player_projections_cached(&state, Some(season)),
+        custom_lineups_cache_get(&state, &season),
+        async { v2_models::load_v2_bundle(&state).await.map(|b| b.is_ready()).unwrap_or(false) },
+    );
     let team_proj_map = p::team_proj_map_for_season(&lineups_all, &proj_map, &custom_lineups, &state);
     let (points, games) = p::projected_points_for_team(&state, &team, season, &team_proj_map, None, None, None).await;
     json_no_store(json!({
@@ -644,7 +660,7 @@ async fn api_projections_team_season_points(
         "season": season,
         "games": games,
         "projectedPoints": (points * 1000.0).round() / 1000.0,
-        "model": "v2_g_diff_evppsh",
+        "model": if v2_ready { "v2_model2_bivariate_poisson" } else { "v2_g_diff_evppsh" },
     }))
 }
 
@@ -658,7 +674,7 @@ async fn api_projections_team_season_points_custom(
     if team.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, json!({"error": "team_required"}));
     }
-    let season = safe_int(body.get("season")).unwrap_or(20252026);
+    let season = safe_int(body.get("season")).unwrap_or_else(|| current_season_id(None));
     let lineup_raw = body.get("lineup").cloned().unwrap_or(Value::Null);
     if !lineup_raw.is_array() {
         return json_err(StatusCode::BAD_REQUEST, json!({"error": "lineup_must_be_array"}));
@@ -669,8 +685,11 @@ async fn api_projections_team_season_points_custom(
     custom_lineups.insert(team.clone(), p::normalize_custom_lineup_entries(Some(&lineup_raw)));
     custom_lineups_cache_set(&state, &season, &key, &custom_lineups).await;
 
-    let lineups_all = lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir).await;
-    let proj_map = p::load_v2_player_projections_cached(&state, Some(season)).await;
+    let (lineups_all, proj_map, v2_ready) = tokio::join!(
+        lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir),
+        p::load_v2_player_projections_cached(&state, Some(season)),
+        async { v2_models::load_v2_bundle(&state).await.map(|b| b.is_ready()).unwrap_or(false) },
+    );
     let team_proj_map = p::team_proj_map_for_season(&lineups_all, &proj_map, &custom_lineups, &state);
     let injuries = p::normalize_injuries(body.get("injuries"));
     let lineup_entries = custom_lineups.get(&team).cloned().unwrap_or_default();
@@ -684,7 +703,7 @@ async fn api_projections_team_season_points_custom(
         "season": season,
         "games": games,
         "projectedPoints": (points * 1000.0).round() / 1000.0,
-        "model": "v2_g_diff_evppsh",
+        "model": if v2_ready { "v2_model2_bivariate_poisson" } else { "v2_g_diff_evppsh" },
     }));
     attach_cookie(resp, set_cookie)
 }
@@ -696,7 +715,7 @@ async fn api_projections_all_teams_custom(
     Json(body): Json<Value>,
 ) -> Response {
     let team = str_value(body.get("team")).to_uppercase();
-    let season = safe_int(body.get("season")).unwrap_or(20252026);
+    let season = safe_int(body.get("season")).unwrap_or_else(|| current_season_id(None));
     let lineup_raw = body.get("lineup").cloned().unwrap_or(Value::Null);
     if !lineup_raw.is_null() && !lineup_raw.is_array() {
         return json_err(StatusCode::BAD_REQUEST, json!({"error": "lineup_must_be_array"}));
@@ -712,8 +731,11 @@ async fn api_projections_all_teams_custom(
     }
     custom_lineups_cache_set(&state, &season, &key, &custom_lineups).await;
 
-    let lineups_all = lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir).await;
-    let proj_map = p::load_v2_player_projections_cached(&state, Some(season)).await;
+    let (lineups_all, proj_map, v2_ready) = tokio::join!(
+        lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir),
+        p::load_v2_player_projections_cached(&state, Some(season)),
+        async { v2_models::load_v2_bundle(&state).await.map(|b| b.is_ready()).unwrap_or(false) },
+    );
     let team_proj_map = p::team_proj_map_for_season(&lineups_all, &proj_map, &custom_lineups, &state);
 
     let all_team_abbrevs = p::all_team_abbrevs(&state);
@@ -722,7 +744,10 @@ async fn api_projections_all_teams_custom(
     }
     let mut teams: Vec<Value> = Vec::new();
     for team_i in &all_team_abbrevs {
-        let (points_i, games_i) = p::projected_points_for_team(&state, team_i, season, &team_proj_map, None, None, None).await;
+        let custom_i = custom_lineups.get(team_i).map(|v| v.as_slice());
+        let (points_i, games_i) = p::projected_points_for_team(
+            &state, team_i, season, &team_proj_map, custom_i, Some(&proj_map), None,
+        ).await;
         teams.push(json!({
             "team": team_i,
             "projectedPoints": (points_i * 1000.0).round() / 1000.0,
@@ -733,7 +758,7 @@ async fn api_projections_all_teams_custom(
     let resp = json_no_store(json!({
         "customTeam": team,
         "season": season,
-        "model": "v2_g_diff_evppsh",
+        "model": if v2_ready { "v2_model2_bivariate_poisson" } else { "v2_g_diff_evppsh" },
         "cachedCustomTeams": custom_lineups.keys().cloned().collect::<Vec<_>>(),
         "teams": teams,
     }));
@@ -746,7 +771,7 @@ async fn api_projections_custom_lineups_cache_get(
     headers: axum::http::HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let season = season_param(&params, "season", 20252026);
+    let season = season_param(&params, "season", current_season_id(None));
     let (key, set_cookie) = actor_key(get_cookie_header(&headers));
     let custom = custom_lineups_cache_get_for(&state, &season, &key).await;
     let resp = json_no_store(json!({
@@ -762,7 +787,7 @@ async fn api_projections_custom_lineups_cache_post(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let season = safe_int(body.get("season")).unwrap_or(20252026);
+    let season = safe_int(body.get("season")).unwrap_or_else(|| current_season_id(None));
     let (key, set_cookie) = actor_key(get_cookie_header(&headers));
 
     if let Some(lbt) = body.get("lineupsByTeam") {
@@ -903,30 +928,39 @@ async fn api_projections_games(
         }
     }
 
-    // Fetch previous-date schedule (B2B), lineups, player projections,
-    // Supabase odds snapshots, and live NHL partner/score odds concurrently.
+    // Fetch previous-date schedule (B2B + yesterday's arena for travel), lineups,
+    // player projections, Model 2 bundle, Supabase odds snapshots, and live NHL partner odds concurrently.
     let prev_date = (date_et - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
     let prev_url = format!("{API_WEB}/v1/schedule/{prev_date}");
-    let (prev_res, lineups_all, proj_map, odds_snapshot_map, live_odds_map) = tokio::join!(
+    let (prev_res, lineups_all, proj_map, v2_bundle, odds_snapshot_map, live_odds_map) = tokio::join!(
         get_json(&state.http, &prev_url, 20),
         lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir),
         p::load_current_player_projections_cached(&state),
+        v2_models::load_v2_bundle(&state),
         odds::load_latest_snapshot_map(state.sb.as_ref(), &game_team_map),
         odds::fetch_partner_odds_map(&state.http, &date_str),
     );
+    let v2_ready_bundle = v2_bundle.filter(|b| b.is_ready());
 
     let mut prev_set: HashSet<String> = HashSet::new();
+    let mut prev_arena_by_team: HashMap<String, String> = HashMap::new();
     if let Ok(js2) = prev_res {
         for wk in js2.get("gameWeek").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
             if str_value(wk.get("date")).get(..10) != Some(prev_date.as_str()) {
                 continue;
             }
             for g in wk.get("games").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
-                if let Some(a) = g.get("homeTeam").and_then(|t| t.get("abbrev")).and_then(Value::as_str) {
-                    prev_set.insert(a.to_uppercase());
-                }
-                if let Some(a) = g.get("awayTeam").and_then(|t| t.get("abbrev")).and_then(Value::as_str) {
-                    prev_set.insert(a.to_uppercase());
+                let h_ab = g.get("homeTeam").and_then(|t| t.get("abbrev")).and_then(Value::as_str).map(|s| s.to_uppercase());
+                let a_ab = g.get("awayTeam").and_then(|t| t.get("abbrev")).and_then(Value::as_str).map(|s| s.to_uppercase());
+                if let Some(ref ha) = h_ab {
+                    prev_set.insert(ha.clone());
+                    prev_arena_by_team.insert(ha.clone(), ha.clone());
+                    if let Some(ref aa) = a_ab {
+                        prev_set.insert(aa.clone());
+                        prev_arena_by_team.insert(aa.clone(), ha.clone());
+                    }
+                } else if let Some(ref aa) = a_ab {
+                    prev_set.insert(aa.clone());
                 }
             }
         }
@@ -947,25 +981,67 @@ async fn api_projections_games(
     let now_utc = chrono::Utc::now();
 
     for g in &mut out {
-        let aa = str_value(g.get("awayTeam").and_then(|t| t.get("abbrev")));
-        let ha = str_value(g.get("homeTeam").and_then(|t| t.get("abbrev")));
-        let proj_away = p::team_proj_from_lineup(&aa, &lineups_all, &proj_map);
-        let proj_home = p::team_proj_from_lineup(&ha, &lineups_all, &proj_map);
-        let dproj = proj_away - proj_home;
+        let aa = str_value(g.get("awayTeam").and_then(|t| t.get("abbrev"))).to_uppercase();
+        let ha = str_value(g.get("homeTeam").and_then(|t| t.get("abbrev"))).to_uppercase();
+        let game_season = safe_int(g.get("season")).unwrap_or_else(|| current_season_id(None));
+        let is_playoff = safe_int(g.get("gameType")).unwrap_or(2) == 3;
+        let apply_carry = game_season >= 20262027;
         let (key, sval, a_b2b, h_b2b) = situation_for(&aa, &ha);
-        let win_away = 1.0 / (1.0 + (-(dproj) - sval).exp());
-        let win_home = 1.0 - win_away;
         g["b2bAway"] = json!(a_b2b);
         g["b2bHome"] = json!(h_b2b);
-        g["projections"] = json!({
-            "projAway": round6(proj_away),
-            "projHome": round6(proj_home),
-            "dProj": round6(dproj),
-            "situationKey": key,
-            "situationValue": (sval * 1e9).round() / 1e9,
-            "winProbAway": round6(win_away),
-            "winProbHome": round6(win_home),
-        });
+
+        // Primary path: Possession Model v2 — Model 2 (3-Stream Bivariate Poisson + Live Daily Faceoff Lineups)
+        let mut used_v2 = false;
+        if let Some(ref bundle) = v2_ready_bundle {
+            let (h_sk, h_gk) = v2_models::extract_lineup_ids(&lineups_all, &ha);
+            let (a_sk, a_gk) = v2_models::extract_lineup_ids(&lineups_all, &aa);
+            let eval_h = v2_models::evaluate_lineup_v2(bundle, &ha, &h_sk, h_gk, h_b2b, apply_carry);
+            let eval_a = v2_models::evaluate_lineup_v2(bundle, &aa, &a_sk, a_gk, a_b2b, apply_carry);
+            let prev_h = prev_arena_by_team.get(&ha).map(|s| s.as_str());
+            let prev_a = prev_arena_by_team.get(&aa).map(|s| s.as_str());
+            if let Some(pred) = v2_models::score_matchup_v2(
+                bundle, &ha, &aa, &eval_h, &eval_a, h_b2b, a_b2b, is_playoff, apply_carry, prev_h, prev_a,
+            ) {
+                let dproj = eval_a.composite_strength - eval_h.composite_strength;
+                g["projections"] = json!({
+                    "model": "v2_model2_bivariate_poisson",
+                    "projAway": round6(eval_a.composite_strength),
+                    "projHome": round6(eval_h.composite_strength),
+                    "dProj": round6(dproj),
+                    "situationKey": key,
+                    "situationValue": (sval * 1e9).round() / 1e9,
+                    "winProbAway": round6(pred.p_win_a),
+                    "winProbHome": round6(pred.p_win_h),
+                    "lamHome": round6(pred.lam_h),
+                    "lamAway": round6(pred.lam_a),
+                    "pRegHome": round6(pred.p_reg_h),
+                    "pOT": round6(pred.p_ot),
+                    "pRegAway": round6(pred.p_reg_a),
+                    "pOver55": round6(pred.p_over_55),
+                    "pPlHome": round6(pred.p_pl_h_m15),
+                    "eloHome": (pred.elo_h * 10.0).round() / 10.0,
+                    "eloAway": (pred.elo_a * 10.0).round() / 10.0,
+                });
+                used_v2 = true;
+            }
+        }
+        if !used_v2 {
+            let proj_away = p::team_proj_from_lineup(&aa, &lineups_all, &proj_map);
+            let proj_home = p::team_proj_from_lineup(&ha, &lineups_all, &proj_map);
+            let dproj = proj_away - proj_home;
+            let win_away = 1.0 / (1.0 + (-(dproj) - sval).exp());
+            let win_home = 1.0 - win_away;
+            g["projections"] = json!({
+                "model": "v2_legacy_logistic",
+                "projAway": round6(proj_away),
+                "projHome": round6(proj_home),
+                "dProj": round6(dproj),
+                "situationKey": key,
+                "situationValue": (sval * 1e9).round() / 1e9,
+                "winProbAway": round6(win_away),
+                "winProbHome": round6(win_home),
+            });
+        }
 
         let st_raw = str_value(g.get("startTimeUTC"));
         let (not_started, started) = if !st_raw.is_empty() {
@@ -1018,6 +1094,94 @@ async fn api_projections_games(
     json_no_store(json!({"date": date_str, "timezone": "ET", "games": out}))
 }
 
+// ── POST /api/projections/score-custom-game ──
+// Exact Model 2 Bivariate Poisson game scorer for `/projections` interactive lineup edits.
+async fn api_projections_score_custom_game(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ha = str_value(body.get("homeTeam")).to_uppercase();
+    let aa = str_value(body.get("awayTeam")).to_uppercase();
+    if ha.is_empty() || aa.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, json!({"error": "homeTeam_and_awayTeam_required"}));
+    }
+    let h_b2b = body.get("homeB2b").and_then(Value::as_bool).unwrap_or(false);
+    let a_b2b = body.get("awayB2b").and_then(Value::as_bool).unwrap_or(false);
+    let is_playoff = body.get("isPlayoff").and_then(Value::as_bool).unwrap_or(false);
+    let season = safe_int(body.get("season")).unwrap_or_else(|| current_season_id(None));
+    let apply_carry = season >= 20262027;
+
+    let Some(bundle) = v2_models::load_v2_bundle(&state).await.filter(|b| b.is_ready()) else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "v2_model2_unavailable"}));
+    };
+    let lineups_all = lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir).await;
+
+    let parse_side = |sk_key: &str, gk_key: &str, team: &str| -> (Vec<(i64, String)>, Option<i64>) {
+        if let Some(arr) = body.get(sk_key).and_then(Value::as_array) {
+            let mut skaters: Vec<(i64, String)> = Vec::with_capacity(arr.len());
+            let mut goalie_from_arr: Option<i64> = None;
+            let mut g1_found = false;
+            for item in arr {
+                let pid = safe_int(item.get("id").or_else(|| item.get("playerId")).or_else(|| item.get("pid"))).unwrap_or(0);
+                if pid <= 0 {
+                    continue;
+                }
+                let pos = str_value(item.get("pos").or_else(|| item.get("position"))).to_uppercase();
+                let unit = str_value(item.get("unit")).to_uppercase();
+                if pos.starts_with('G') {
+                    if unit == "G1" || !g1_found {
+                        goalie_from_arr = Some(pid);
+                        if unit == "G1" {
+                            g1_found = true;
+                        }
+                    }
+                } else {
+                    let p2 = if pos.starts_with('D') { "D" } else { "F" };
+                    skaters.push((pid, p2.to_string()));
+                }
+            }
+            let explicit_gk = safe_int(body.get(gk_key)).filter(|&id| id > 0);
+            let gk = explicit_gk.or(goalie_from_arr).or_else(|| v2_models::extract_lineup_ids(&lineups_all, team).1);
+            (skaters, gk)
+        } else {
+            let (sk, default_gk) = v2_models::extract_lineup_ids(&lineups_all, team);
+            let explicit_gk = safe_int(body.get(gk_key)).filter(|&id| id > 0);
+            (sk, explicit_gk.or(default_gk))
+        }
+    };
+
+    let (h_sk, h_gk) = parse_side("homeSkaters", "homeGoalie", &ha);
+    let (a_sk, a_gk) = parse_side("awaySkaters", "awayGoalie", &aa);
+    let eval_h = v2_models::evaluate_lineup_v2(&bundle, &ha, &h_sk, h_gk, h_b2b, apply_carry);
+    let eval_a = v2_models::evaluate_lineup_v2(&bundle, &aa, &a_sk, a_gk, a_b2b, apply_carry);
+
+    let Some(pred) = v2_models::score_matchup_v2(
+        &bundle, &ha, &aa, &eval_h, &eval_a, h_b2b, a_b2b, is_playoff, apply_carry, None, None,
+    ) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "score_failed"}));
+    };
+
+    json_no_store(json!({
+        "ok": true,
+        "model": "v2_model2_bivariate_poisson",
+        "homeTeam": ha,
+        "awayTeam": aa,
+        "winProbHome": round6(pred.p_win_h),
+        "winProbAway": round6(pred.p_win_a),
+        "lamHome": round6(pred.lam_h),
+        "lamAway": round6(pred.lam_a),
+        "pRegHome": round6(pred.p_reg_h),
+        "pOT": round6(pred.p_ot),
+        "pRegAway": round6(pred.p_reg_a),
+        "pOver55": round6(pred.p_over_55),
+        "pPlHome": round6(pred.p_pl_h_m15),
+        "projHome": round6(eval_h.composite_strength),
+        "projAway": round6(eval_a.composite_strength),
+        "eloHome": (pred.elo_h * 10.0).round() / 10.0,
+        "eloAway": (pred.elo_a * 10.0).round() / 10.0,
+    }))
+}
+
 fn game_payload(
     g: &Value,
     ha: &str,
@@ -1049,7 +1213,7 @@ async fn api_projections_simulate_season(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let season = safe_int(body.get("season")).unwrap_or(20252026);
+    let season = safe_int(body.get("season")).unwrap_or_else(|| current_season_id(None));
     let seed = safe_int(body.get("seed"));
     let mut rng = match seed {
         Some(s) => Mt19937::new(s as u32),
@@ -1105,6 +1269,7 @@ async fn api_projections_simulate_season(
     )
     .await;
 
+    let v2_ready = v2_models::load_v2_bundle(&state).await.map(|b| b.is_ready()).unwrap_or(false);
     let resp = json_no_store(json!({
         "season": season,
         "standings": sim_result.get("standings"),
@@ -1112,7 +1277,7 @@ async fn api_projections_simulate_season(
         "playoffs": sim_result.get("playoffs"),
         "playerStats": sim_result.get("playerStats"),
         "simulatedGames": schedule.len(),
-        "model": "v2_g_diff_evppsh",
+        "model": if v2_ready { "v2_model2_bivariate_poisson" } else { "v2_g_diff_evppsh" },
     }));
     attach_cookie(resp, set_cookie)
 }
@@ -1166,7 +1331,7 @@ async fn api_projections_simulate_season_batch(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let season = safe_int(body.get("season")).unwrap_or(20252026);
+    let season = safe_int(body.get("season")).unwrap_or_else(|| current_season_id(None));
     let num_sims = safe_int(body.get("numSims")).unwrap_or(100).clamp(1, 10000);
     let base_seed = safe_int(body.get("seed")).unwrap_or_else(|| {
         let mut rng = Mt19937::new(
@@ -1381,12 +1546,13 @@ async fn api_projections_simulate_season_batch(
             .then_with(|| str_value(a.get("name")).cmp(&str_value(b.get("name"))))
     });
 
+    let v2_ready = v2_models::load_v2_bundle(&state).await.map(|b| b.is_ready()).unwrap_or(false);
     let resp = json_no_store(json!({
         "numSims": num_sims,
         "season": season,
         "teamAgg": team_list,
         "playerAgg": player_list,
-        "model": "v2_g_diff_evppsh",
+        "model": if v2_ready { "v2_model2_bivariate_poisson" } else { "v2_g_diff_evppsh" },
     }));
     attach_cookie(resp, set_cookie)
 }

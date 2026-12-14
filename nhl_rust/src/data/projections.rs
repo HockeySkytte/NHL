@@ -245,6 +245,8 @@ pub fn compute_projection_value(r: &Value) -> f64 {
 }
 
 /// `_build_v2_player_projections(season)`: cached at the builder level.
+/// Uses Moncton v2 Model 3 (2026/27 age-adjusted + NHLe projections) whenever
+/// `SUPABASE_MONCTON_URL` is configured, falling back to legacy Supabase otherwise.
 pub async fn build_v2_player_projections(
     state: &AppState,
     season: Option<i64>,
@@ -255,6 +257,46 @@ pub async fn build_v2_player_projections(
             return rows;
         }
     }
+
+    // Primary path: Possession Model v2 / Model 3 (2026/27) from Moncton Supabase!
+    if let Some(bundle) = crate::data::v2_models::load_v2_bundle(state).await {
+        if bundle.is_ready() {
+            let ctx_season = 20252026i64;
+            let (ctx_rows, roster_val) = tokio::join!(
+                crate::data::rapm::load_context_rows(&state.caches, state.sb.as_ref(), ctx_season),
+                crate::data::rosters::all_rosters(&state.caches, &state.http),
+            );
+            let mut ctx_by_pid: HashMap<i64, (Option<f64>, Option<f64>, Option<f64>)> = HashMap::new();
+            for row in ctx_rows.iter() {
+                if str_value(row.get("StrengthState")).trim() != "5v5" {
+                    continue;
+                }
+                let pid = safe_int(row.get("PlayerID"))
+                    .or_else(|| safe_int(row.get("player_id")))
+                    .unwrap_or(0);
+                if pid > 0 {
+                    ctx_by_pid.insert(
+                        pid,
+                        (
+                            parse_locale_float(row.get("QoT_blend_xG67_G33")),
+                            parse_locale_float(row.get("QoC_blend_xG67_G33")),
+                            parse_locale_float(row.get("ZS_Difficulty")),
+                        ),
+                    );
+                }
+            }
+            let empty_map = serde_json::Map::new();
+            let roster_map = roster_val.as_object().unwrap_or(&empty_map);
+            let result = crate::data::v2_models::build_model3_player_projections_json(
+                &bundle,
+                &ctx_by_pid,
+                roster_map,
+            );
+            state.caches.v2_build.insert(cache_key, Value::Array(result.clone()));
+            return result;
+        }
+    }
+
     let Some(sb) = state.sb.as_ref() else { return Vec::new() };
 
     let mut db_filters: Vec<(&str, String)> = Vec::new();
@@ -500,6 +542,10 @@ pub async fn build_v2_player_projections_latest(
 ) -> (Vec<Value>, i64) {
     let season = season.unwrap_or_else(|| current_season_id(None));
     let mut players = build_v2_player_projections(state, Some(season)).await;
+    if !players.is_empty() && state.sb_moncton.is_some() {
+        // Model 3 projects the 20262027 season (and forward).
+        return (players, 20262027);
+    }
     let mut effective_season = season;
     if players.is_empty() {
         if let Some(fallback_season) = latest_v2_projection_season(state).await {
@@ -643,6 +689,44 @@ fn pick_latest_current_projections(rows: &[Value]) -> HashMap<i64, Value> {
 pub async fn load_current_player_projections_cached(state: &AppState) -> HashMap<i64, Value> {
     if let Some(v) = state.caches.current_player_projections.get(&()) {
         return value_to_pid_map(&v);
+    }
+    // Primary path: derive current 2026/27 player projections map from Moncton v2 Model 3!
+    if let Some(bundle) = crate::data::v2_models::load_v2_bundle(state).await {
+        if bundle.is_ready() {
+            let players = build_v2_player_projections(state, Some(20262027)).await;
+            let mut out: HashMap<i64, Value> = HashMap::new();
+            for p in players {
+                let pid = safe_int(p.get("player_id")).unwrap_or(0);
+                if pid <= 0 {
+                    continue;
+                }
+                let f = |key: &str| parse_locale_float(p.get(key)).unwrap_or(0.0);
+                let total = f("evo") + f("evd") + f("pp_raw") + f("sh_raw") + f("gax") + f("gsax");
+                out.insert(
+                    pid,
+                    json!({
+                        "season": 20262027,
+                        "player_id": pid,
+                        "player": str_value(p.get("name")),
+                        "position": str_value(p.get("position")),
+                        "team": str_value(p.get("team")),
+                        "raw_projected_value": round6(total),
+                        "projected_value": round6(total),
+                        "games_in_window": safe_int(p.get("raw_gp")).unwrap_or(0),
+                        "rookie_factor": 0.0,
+                        "model_key": "v2_model3_20262027",
+                        "proj_pts_82": p.get("proj_pts_82").cloned().unwrap_or(Value::Null),
+                        "proj_season_pd_60": p.get("proj_season_pd_60").cloned().unwrap_or(Value::Null),
+                        "proj_gsax_60": p.get("proj_gsax_60").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            }
+            if !out.is_empty() {
+                let v = json!(out.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<serde_json::Map<_, _>>());
+                state.caches.current_player_projections.insert((), v);
+                return out;
+            }
+        }
     }
     let Some(sb) = state.sb.as_ref() else { return HashMap::new() };
     let season = current_season_id(None);
@@ -975,6 +1059,29 @@ pub async fn projected_points_for_team(
     let mut usable_games = 0i64;
     let lg = v2_lg_avg(season);
 
+    // Check if Moncton v2 Model 2 Bivariate Poisson engine is available!
+    let v2_bundle = crate::data::v2_models::load_v2_bundle(state).await.filter(|b| b.is_ready());
+    let apply_carry = season >= 20262027;
+    let v2_team_evals = if let Some(ref bundle) = v2_bundle {
+        let lineups_all = crate::data::lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir).await;
+        let all_teams: Vec<String> = TEAM_CONF.iter().map(|(t, _)| (*t).to_string()).collect();
+        let mut custom_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        if let Some(entries) = lineup_entries {
+            if !entries.is_empty() {
+                custom_map.insert(team.to_uppercase(), entries.to_vec());
+            }
+        }
+        Some(crate::data::v2_models::build_team_lineup_evals_map(
+            bundle,
+            &lineups_all,
+            if custom_map.is_empty() { None } else { Some(&custom_map) },
+            &all_teams,
+            apply_carry,
+        ))
+    } else {
+        None
+    };
+
     for g in &team_games {
         let away = str_value(g.get("away")).to_uppercase();
         let home = str_value(g.get("home")).to_uppercase();
@@ -986,13 +1093,6 @@ pub async fn projected_points_for_team(
             continue;
         }
         let opp = if away == team { &home } else { &away };
-        let mut team_proj = team_proj_map.get(team).copied().unwrap_or(0.0);
-        let opp_proj = team_proj_map.get(opp.as_str()).copied().unwrap_or(0.0);
-
-        if let (Some(injuries), Some(lineup_entries), Some(proj_map)) = (injuries, lineup_entries, proj_map) {
-            team_proj = team_proj_with_injuries(team_proj, lineup_entries, proj_map, injuries, &date_iso);
-        }
-
         let team_is_b2b = is_b2b_in_set(&team_dates, &date_iso);
         let opp_is_b2b = opp_dates_map
             .get(opp.as_str())
@@ -1002,6 +1102,45 @@ pub async fn projected_points_for_team(
         } else {
             (team_is_b2b, opp_is_b2b)
         };
+
+        // Primary path: Model 2 Bivariate Poisson expected points!
+        if let (Some(ref bundle), Some(ref evals)) = (&v2_bundle, &v2_team_evals) {
+            let team_eval_override = match (injuries, lineup_entries) {
+                (Some(injs), Some(entries)) if !injs.is_empty() && !entries.is_empty() => {
+                    let (sk, gk) = crate::data::v2_models::apply_injuries_to_lineup_ids(entries, injs, &date_iso);
+                    Some(crate::data::v2_models::evaluate_lineup_v2(bundle, team, &sk, gk, team_is_b2b, apply_carry))
+                }
+                _ => None,
+            };
+            let h_eval = if home == team {
+                team_eval_override.as_ref().or_else(|| evals.get(&home))
+            } else {
+                evals.get(&home)
+            };
+            let a_eval = if away == team {
+                team_eval_override.as_ref().or_else(|| evals.get(&away))
+            } else {
+                evals.get(&away)
+            };
+            if let (Some(he), Some(ae)) = (h_eval, a_eval) {
+                if let Some(pred) = crate::data::v2_models::score_matchup_v2(
+                    bundle, &home, &away, he, ae, home_b2b, away_b2b, false, apply_carry, None, None,
+                ) {
+                    let game_points = if home == team { pred.exp_pts_h } else { pred.exp_pts_a };
+                    projected_points += game_points.max(0.0);
+                    usable_games += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Legacy fallback when Moncton Supabase is not configured
+        let mut team_proj = team_proj_map.get(team).copied().unwrap_or(0.0);
+        let opp_proj = team_proj_map.get(opp.as_str()).copied().unwrap_or(0.0);
+
+        if let (Some(injuries), Some(lineup_entries), Some(proj_map)) = (injuries, lineup_entries, proj_map) {
+            team_proj = team_proj_with_injuries(team_proj, lineup_entries, proj_map, injuries, &date_iso);
+        }
 
         let home_proj = if home == team { team_proj } else { opp_proj };
         let away_proj = if away == team { team_proj } else { opp_proj };
@@ -1380,20 +1519,60 @@ pub fn seed_playoffs(standings: &[Value]) -> (Vec<String>, Vec<String>) {
     (east, west)
 }
 
-/// `_simulate_series(top, bottom, team_proj_map, season, rng)`.
-pub fn simulate_series(top: &str, bottom: &str, team_proj_map: &HashMap<String, f64>, season: i64, rng: &mut Mt19937) -> Value {
+/// `_simulate_series(top, bottom, team_proj_map, season, rng)` with optional Model 2 Bivariate Poisson.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_series_v2(
+    top: &str,
+    bottom: &str,
+    team_proj_map: &HashMap<String, f64>,
+    season: i64,
+    rng: &mut Mt19937,
+    v2_bundle: Option<&crate::data::v2_models::V2Bundle>,
+    v2_team_evals: Option<&HashMap<String, crate::data::v2_models::LineupEval>>,
+    apply_carry: bool,
+) -> Value {
     let mut top_wins = 0;
     let mut bottom_wins = 0;
     let mut games_played = 0;
     let home_pattern = [top, top, bottom, bottom, top, bottom, top];
+    // Precompute home-ice win probabilities for both hosting configurations in this series
+    let p_top_host = if let (Some(bundle), Some(evals)) = (v2_bundle, v2_team_evals) {
+        match (evals.get(top), evals.get(bottom)) {
+            (Some(te), Some(be)) => crate::data::v2_models::score_matchup_v2(
+                bundle, top, bottom, te, be, false, false, true, apply_carry, None, None,
+            ).map(|pr| pr.p_win_h),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let p_bot_host = if let (Some(bundle), Some(evals)) = (v2_bundle, v2_team_evals) {
+        match (evals.get(bottom), evals.get(top)) {
+            (Some(be), Some(te)) => crate::data::v2_models::score_matchup_v2(
+                bundle, bottom, top, be, te, false, false, true, apply_carry, None, None,
+            ).map(|pr| pr.p_win_h),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     while top_wins < 4 && bottom_wins < 4 {
         let home = home_pattern[games_played];
         let away = if home == top { bottom } else { top };
-        let p_home = v2_win_probability(
-            team_proj_map.get(home).copied().unwrap_or(0.0),
-            team_proj_map.get(away).copied().unwrap_or(0.0),
-            false, false, season,
-        );
+        let p_home = if home == top {
+            p_top_host.unwrap_or_else(|| v2_win_probability(
+                team_proj_map.get(home).copied().unwrap_or(0.0),
+                team_proj_map.get(away).copied().unwrap_or(0.0),
+                false, false, season,
+            ))
+        } else {
+            p_bot_host.unwrap_or_else(|| v2_win_probability(
+                team_proj_map.get(home).copied().unwrap_or(0.0),
+                team_proj_map.get(away).copied().unwrap_or(0.0),
+                false, false, season,
+            ))
+        };
         let winner = if rng.next_f64() < p_home { home } else { away };
         if winner == top {
             top_wins += 1;
@@ -1410,20 +1589,24 @@ pub fn simulate_series(top: &str, bottom: &str, team_proj_map: &HashMap<String, 
     })
 }
 
-/// `_simulate_playoffs(seeds, team_proj_map, season, rng)`.
-pub fn simulate_playoffs(
+/// `_simulate_playoffs(seeds, team_proj_map, season, rng)` with optional Model 2 Bivariate Poisson.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_playoffs_v2(
     seeds: (Vec<String>, Vec<String>),
     team_proj_map: &HashMap<String, f64>,
     season: i64,
     rng: &mut Mt19937,
+    v2_bundle: Option<&crate::data::v2_models::V2Bundle>,
+    v2_team_evals: Option<&HashMap<String, crate::data::v2_models::LineupEval>>,
+    apply_carry: bool,
 ) -> Value {
     let (east, west) = seeds;
     let mut conf_round = |team_list: &[String]| -> Vec<Value> {
         vec![
-            simulate_series(&team_list[0], &team_list[7], team_proj_map, season, rng),
-            simulate_series(&team_list[1], &team_list[6], team_proj_map, season, rng),
-            simulate_series(&team_list[2], &team_list[5], team_proj_map, season, rng),
-            simulate_series(&team_list[3], &team_list[4], team_proj_map, season, rng),
+            simulate_series_v2(&team_list[0], &team_list[7], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
+            simulate_series_v2(&team_list[1], &team_list[6], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
+            simulate_series_v2(&team_list[2], &team_list[5], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
+            simulate_series_v2(&team_list[3], &team_list[4], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
         ]
     };
     let east_r1 = conf_round(&east);
@@ -1442,23 +1625,23 @@ pub fn simulate_playoffs(
     let west_remain = reseeds(&west_r1, &west);
 
     let east_r2 = vec![
-        simulate_series(&east_remain[0], &east_remain[3], team_proj_map, season, rng),
-        simulate_series(&east_remain[1], &east_remain[2], team_proj_map, season, rng),
+        simulate_series_v2(&east_remain[0], &east_remain[3], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
+        simulate_series_v2(&east_remain[1], &east_remain[2], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
     ];
     let west_r2 = vec![
-        simulate_series(&west_remain[0], &west_remain[3], team_proj_map, season, rng),
-        simulate_series(&west_remain[1], &west_remain[2], team_proj_map, season, rng),
+        simulate_series_v2(&west_remain[0], &west_remain[3], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
+        simulate_series_v2(&west_remain[1], &west_remain[2], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry),
     ];
 
     let east_final_seeds = reseeds(&east_r2, &east_remain);
     let west_final_seeds = reseeds(&west_r2, &west_remain);
-    let east_conf_final = simulate_series(&east_final_seeds[0], &east_final_seeds[1], team_proj_map, season, rng);
-    let west_conf_final = simulate_series(&west_final_seeds[0], &west_final_seeds[1], team_proj_map, season, rng);
+    let east_conf_final = simulate_series_v2(&east_final_seeds[0], &east_final_seeds[1], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry);
+    let west_conf_final = simulate_series_v2(&west_final_seeds[0], &west_final_seeds[1], team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry);
 
-    let stanley = simulate_series(
+    let stanley = simulate_series_v2(
         &str_value(east_conf_final.get("winner")),
         &str_value(west_conf_final.get("winner")),
-        team_proj_map, season, rng,
+        team_proj_map, season, rng, v2_bundle, v2_team_evals, apply_carry,
     );
 
     json!({
@@ -1487,6 +1670,22 @@ pub async fn run_single_sim(
 ) -> Value {
     let lg = v2_lg_avg(season);
     let sqrt2 = std::f64::consts::SQRT_2;
+    // Primary path: Model 2 Bivariate Poisson game-by-game & playoff simulation!
+    let v2_bundle = crate::data::v2_models::load_v2_bundle(state).await.filter(|b| b.is_ready());
+    let apply_carry = season >= 20262027;
+    let v2_team_evals = if let Some(ref bundle) = v2_bundle {
+        let lineups_all = crate::data::lineups::load_all(&state.caches, state.sb.as_ref(), &state.cfg.static_dir).await;
+        Some(crate::data::v2_models::build_team_lineup_evals_map(
+            bundle,
+            &lineups_all,
+            custom_lineups,
+            teams,
+            apply_carry,
+        ))
+    } else {
+        None
+    };
+
     let mut results: Vec<Value> = Vec::new();
     for g in schedule {
         let home = str_value(g.get("home")).to_uppercase();
@@ -1495,45 +1694,78 @@ pub async fn run_single_sim(
         if home.is_empty() || away.is_empty() || !team_proj_map.contains_key(&home) || !team_proj_map.contains_key(&away) {
             continue;
         }
-        let mut home_proj = team_proj_map.get(&home).copied().unwrap_or(0.0);
-        let mut away_proj = team_proj_map.get(&away).copied().unwrap_or(0.0);
+        let hb = b2b_sets.get(&home).map(|s| s.contains(&date_iso)).unwrap_or(false);
+        let ab = b2b_sets.get(&away).map(|s| s.contains(&date_iso)).unwrap_or(false);
 
-        if let (Some(inj), Some(cl)) = (injuries_by_team, custom_lineups) {
-            if let Some(entries) = cl.get(&home) {
-                if let Some(injs) = inj.get(&home) {
-                    home_proj = team_proj_with_injuries(home_proj, entries, proj_map, injs, &date_iso);
+        let (gh, ga, winner, loser, ot) = if let (Some(ref bundle), Some(ref evals)) = (&v2_bundle, &v2_team_evals) {
+            let h_override = injuries_by_team
+                .and_then(|m| m.get(&home))
+                .filter(|v| !v.is_empty())
+                .and_then(|injs| custom_lineups.and_then(|cl| cl.get(&home)).map(|ent| (ent, injs)))
+                .map(|(ent, injs)| {
+                    let (sk, gk) = crate::data::v2_models::apply_injuries_to_lineup_ids(ent, injs, &date_iso);
+                    crate::data::v2_models::evaluate_lineup_v2(bundle, &home, &sk, gk, hb, apply_carry)
+                });
+            let a_override = injuries_by_team
+                .and_then(|m| m.get(&away))
+                .filter(|v| !v.is_empty())
+                .and_then(|injs| custom_lineups.and_then(|cl| cl.get(&away)).map(|ent| (ent, injs)))
+                .map(|(ent, injs)| {
+                    let (sk, gk) = crate::data::v2_models::apply_injuries_to_lineup_ids(ent, injs, &date_iso);
+                    crate::data::v2_models::evaluate_lineup_v2(bundle, &away, &sk, gk, ab, apply_carry)
+                });
+            let he = h_override.as_ref().or_else(|| evals.get(&home));
+            let ae = a_override.as_ref().or_else(|| evals.get(&away));
+            if let (Some(he), Some(ae)) = (he, ae) {
+                if let Some(pred) = crate::data::v2_models::score_matchup_v2(
+                    bundle, &home, &away, he, ae, hb, ab, false, apply_carry, None, None,
+                ) {
+                    let (g_h, g_a, home_won, went_ot) = crate::data::v2_models::sample_game_from_pred(&pred, rng);
+                    let (w, l) = if home_won { (home.clone(), away.clone()) } else { (away.clone(), home.clone()) };
+                    (g_h as i64, g_a as i64, w, l, went_ot)
+                } else {
+                    (3, 2, home.clone(), away.clone(), false)
                 }
+            } else {
+                (3, 2, home.clone(), away.clone(), false)
             }
-            if let Some(entries) = cl.get(&away) {
-                if let Some(injs) = inj.get(&away) {
-                    away_proj = team_proj_with_injuries(away_proj, entries, proj_map, injs, &date_iso);
-                }
-            }
-        }
-        let hb = if b2b_sets.get(&home).map(|s| s.contains(&date_iso)).unwrap_or(false) { 1 } else { 0 };
-        let ab = if b2b_sets.get(&away).map(|s| s.contains(&date_iso)).unwrap_or(false) { 1 } else { 0 };
-        let sit = v2_situation(hb == 1, ab == 1);
-        let mu = V2_CONSERVATIVE_WEIGHT * (home_proj - away_proj + sit);
-        let gf_home = (lg + mu / 2.0).max(0.5);
-        let gf_away = (lg - mu / 2.0).max(0.5);
-        let sigma = (gf_home + gf_away).sqrt();
-        let p_home = 0.5 * (1.0 + libm::erf(mu / (sigma * sqrt2)));
-        let gh = poisson_draw(gf_home, rng);
-        let ga = poisson_draw(gf_away, rng);
-        let (winner, loser, mut ot) = if gh > ga {
-            (home.clone(), away.clone(), false)
-        } else if ga > gh {
-            (away.clone(), home.clone(), false)
         } else {
-            if rng.next_f64() < p_home {
+            let mut home_proj = team_proj_map.get(&home).copied().unwrap_or(0.0);
+            let mut away_proj = team_proj_map.get(&away).copied().unwrap_or(0.0);
+            if let (Some(inj), Some(cl)) = (injuries_by_team, custom_lineups) {
+                if let Some(entries) = cl.get(&home) {
+                    if let Some(injs) = inj.get(&home) {
+                        home_proj = team_proj_with_injuries(home_proj, entries, proj_map, injs, &date_iso);
+                    }
+                }
+                if let Some(entries) = cl.get(&away) {
+                    if let Some(injs) = inj.get(&away) {
+                        away_proj = team_proj_with_injuries(away_proj, entries, proj_map, injs, &date_iso);
+                    }
+                }
+            }
+            let sit = v2_situation(hb, ab);
+            let mu = V2_CONSERVATIVE_WEIGHT * (home_proj - away_proj + sit);
+            let gf_home = (lg + mu / 2.0).max(0.5);
+            let gf_away = (lg - mu / 2.0).max(0.5);
+            let sigma = (gf_home + gf_away).sqrt();
+            let p_home = 0.5 * (1.0 + libm::erf(mu / (sigma * sqrt2)));
+            let gh = poisson_draw(gf_home, rng);
+            let ga = poisson_draw(gf_away, rng);
+            let (winner, loser, mut ot) = if gh > ga {
+                (home.clone(), away.clone(), false)
+            } else if ga > gh {
+                (away.clone(), home.clone(), false)
+            } else if rng.next_f64() < p_home {
                 (home.clone(), away.clone(), true)
             } else {
                 (away.clone(), home.clone(), true)
+            };
+            if !ot && (gh - ga).abs() == 1 && rng.next_f64() < 0.30 {
+                ot = true;
             }
+            (gh, ga, winner, loser, ot)
         };
-        if !ot && (gh - ga).abs() == 1 && rng.next_f64() < 0.30 {
-            ot = true;
-        }
         let home_scorers = simulate_goal_scorers(team_rosters.get(&home).map(|r| r.as_slice()).unwrap_or(&[]), gh, rng);
         let away_scorers = simulate_goal_scorers(team_rosters.get(&away).map(|r| r.as_slice()).unwrap_or(&[]), ga, rng);
         results.push(json!({
@@ -1618,7 +1850,15 @@ pub async fn run_single_sim(
         east = top16[..top16.len().min(8)].to_vec();
         west = if top16.len() > 8 { top16[8..].to_vec() } else { Vec::new() };
     }
-    let playoffs = simulate_playoffs((east.clone(), west.clone()), team_proj_map, season, rng);
+    let playoffs = simulate_playoffs_v2(
+        (east.clone(), west.clone()),
+        team_proj_map,
+        season,
+        rng,
+        v2_bundle.as_deref(),
+        v2_team_evals.as_ref(),
+        apply_carry,
+    );
 
     json!({
         "standings": standings,

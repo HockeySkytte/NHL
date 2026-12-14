@@ -70,6 +70,8 @@ pub struct Caches {
     pub custom_lineups: TtlCache<(String, i64), Value>,
     pub playoff_bracket: TtlCache<i64, Value>,
     pub community_feed: TtlCache<String, Value>,
+    /// Unified v2 Model 1/2/3 + NHLe bundle loaded from Moncton Supabase (`v2_*`).
+    pub v2_bundle: TtlCache<(), Arc<crate::data::v2_models::V2Bundle>>,
     /// Pre-parsed TTLs (avoids `std::env::var` per PBP/shifts request).
     pub pbp_ttl_secs_val: u64,
     pub shifts_ttl_secs_val: u64,
@@ -321,6 +323,10 @@ impl Caches {
                 env_ttl("COMMUNITY_FEED_CACHE_TTL_SECONDS", 300),
                 8,
             ),
+            v2_bundle: TtlCache::new(
+                env_ttl("V2_MODELS_CACHE_TTL_SECONDS", 1800),
+                2,
+            ),
             pbp_ttl_secs_val: pbp_ttl.as_secs(),
             shifts_ttl_secs_val: shifts_ttl.as_secs(),
             inflight: InFlight::new(),
@@ -343,6 +349,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub templates: TemplateEnv,
     pub sb: Option<SbClient>,
+    pub sb_moncton: Option<SbClient>,
     pub caches: Arc<Caches>,
     pub teams: Arc<Vec<Value>>,
     pub about: Arc<AboutData>,
@@ -364,6 +371,12 @@ impl AppState {
             .map_err(|e| ApiError::Internal(format!("failed to build HTTP client: {e}")))?;
 
         let sb = SbClient::from_env(http.clone());
+        let sb_moncton = SbClient::from_moncton_env(http.clone());
+        if sb_moncton.is_some() {
+            tracing::info!("Moncton v2 Supabase client configured (SUPABASE_MONCTON_URL)");
+        } else {
+            tracing::warn!("SUPABASE_MONCTON_URL not set; v2 Model 2/3 will fall back to legacy");
+        }
         let templates = TemplateEnv::new(&cfg)?;
         let (teams_vec, last_dates_map) = tokio::join!(
             teams::load(sb.as_ref(), &cfg),
@@ -381,6 +394,7 @@ impl AppState {
             http,
             templates,
             sb,
+            sb_moncton,
             caches: Arc::new(Caches::new()),
             teams,
             about,

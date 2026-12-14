@@ -591,12 +591,19 @@ function renderTable(games){
       <button class="lineup-btn" type="button" data-game="${g.id}" data-side="home" data-team="${h.abbrev||''}"${lineupDisabled}>${h.abbrev||'HOME'}</button>
     </div>`;
 
+    const lamA = over?.lamAway ?? p.lamAway;
+    const lamH = over?.lamHome ?? p.lamHome;
+    const pOtVal = over?.pOT ?? p.pOT;
+    const pO55Val = over?.pOver55 ?? p.pOver55;
+    const winTitle = (Number.isFinite(Number(lamA)) && Number.isFinite(Number(lamH)))
+      ? ` title="Model 2 xG: ${a.abbrev||'Away'} ${Number(lamA).toFixed(2)} – ${Number(lamH).toFixed(2)} ${h.abbrev||'Home'}${Number.isFinite(Number(pOtVal)) ? ` • OT ${(Number(pOtVal)*100).toFixed(1)}%` : ''}${Number.isFinite(Number(pO55Val)) ? ` • O5.5 ${(Number(pO55Val)*100).toFixed(1)}%` : ''}"`
+      : '';
     if(isMobile){
       return `<tr class="proj-row" data-href="/odds/${g.id}" style="cursor:pointer;">
         <td class="col-center">${(betA!=null && betA>0) ? `<span class="bet-chip" style="background:${betBgA}; color:${getTextColorForBg(betBgA)}">${(betA*100).toFixed(1)}%</span>` : ''}</td>
         <td class="col-center">${oddsAInput}</td>
         <td class="col-right">${awayCell}</td>
-        <td class="col-center">
+        <td class="col-center"${winTitle}>
           <div class="win-duo">
             <span class="win-chip" style="background:${winBgA}; color:${getTextColorForBg(winBgA)}">${winA}</span>
             <span class="win-chip" style="background:${winBgH}; color:${getTextColorForBg(winBgH)}">${winH}</span>
@@ -613,7 +620,7 @@ function renderTable(games){
       <td class="col-center">${(betA!=null && betA>0) ? `<span class="bet-chip" style="background:${betBgA}; color:${getTextColorForBg(betBgA)}">${(betA*100).toFixed(1)}%</span>` : ''}</td>
       <td class="col-center">${oddsAInput}</td>
       <td class="col-right">${awayCell}</td>
-      <td class="col-center">
+      <td class="col-center"${winTitle}>
         <div class="win-duo">
           <span class="win-chip" style="background:${winBgA}; color:${getTextColorForBg(winBgA)}">${winA}</span>
           <span class="win-chip" style="background:${winBgH}; color:${getTextColorForBg(winBgH)}">${winH}</span>
@@ -1300,31 +1307,70 @@ function adjustWinForSelection(gameId, side, ratioDelta){
   renderTable(tableGames);
 }
 
-function recomputeWinWithSelection(gameId, side, selected){
+async function recomputeWinWithSelection(gameId, side, selected){
   const g = window._currentGamesById[gameId];
   if(!g || !g.projections) return;
+  const homeTeam = g.homeTeam?.abbrev || '';
+  const awayTeam = g.awayTeam?.abbrev || '';
+
+  // Primary path: call backend Model 2 Bivariate Poisson scorer with custom lineup(s).
+  try{
+    const gameSels = (window._lineupSelections && window._lineupSelections[gameId]) || {};
+    const mapSel = (arr) => Array.isArray(arr) ? arr.map(p => ({ id: p.id, pos: p.pos, unit: p.unit })) : null;
+    const payload = {
+      homeTeam,
+      awayTeam,
+      homeSkaters: mapSel(gameSels.home),
+      awaySkaters: mapSel(gameSels.away),
+      homeB2b: !!g.b2bHome,
+      awayB2b: !!g.b2bAway,
+      isPlayoff: Number(g.gameType) === 3,
+      season: Number(g.season) || undefined,
+    };
+    const r = await fetch('/api/projections/score-custom-game', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if(r.ok){
+      const js = await r.json();
+      if(js && Number.isFinite(Number(js.winProbHome)) && Number.isFinite(Number(js.winProbAway))){
+        window._winOverrides[gameId] = {
+          away: Number(js.winProbAway),
+          home: Number(js.winProbHome),
+          lamAway: Number(js.lamAway),
+          lamHome: Number(js.lamHome),
+          pOT: Number(js.pOT),
+          pOver55: Number(js.pOver55),
+        };
+        renderTable(Object.values(window._currentGamesById));
+        return;
+      }
+    }
+  }catch(err){
+    console.warn('[recompute] Model 2 backend scoring failed, falling back to local:', err);
+  }
+
+  // Fallback: client-side logistic approximation
   const projBaseAway = Number(g.projections.projAway) || 0;
   const projBaseHome = Number(g.projections.projHome) || 0;
   const sVal = Number(g.projections.situationValue) || 0;
-  const team = side==='away' ? (g.awayTeam?.abbrev||'') : (g.homeTeam?.abbrev||'');
+  const team = side==='away' ? awayTeam : homeTeam;
   const projMap = window._currentProjCache || {};
   const ROOKIE_FALLBACK = { 'D': -0.031768511, 'F': -0.024601581, 'G': -0.12 };
   const sumTeam = ()=>{
     let total = 0;
-    // Non-goalies: sum all
     for(const p of selected){
       const POS = (p.pos||'F').toUpperCase()[0];
       if(POS==='G') continue;
       const m = (p.id && projMap[p.id]) ? projMap[p.id] : null;
       if(m && Number.isFinite(m.rawTotal)) total += m.rawTotal; else total += (ROOKIE_FALLBACK[POS] ?? ROOKIE_FALLBACK['F']);
     }
-    // Goalies: include only one, prefer unit G1
     const goalies = selected.filter(p=> (p.pos||'F').toUpperCase().startsWith('G'));
     let gPick = goalies.find(p=> String(p.unit||'').toUpperCase()==='G1') || goalies[0] || null;
     if(gPick){
       const m = (gPick.id && projMap[gPick.id]) ? projMap[gPick.id] : null;
       const gValue = (m && Number.isFinite(m.rawTotal)) ? m.rawTotal : ROOKIE_FALLBACK['G'];
-      console.log('[recompute] Selected goalie:', gPick.name, 'ID:', gPick.id, 'Metrics:', m, 'Value:', gValue);
       total += gValue;
     }
     return total;
@@ -1338,7 +1384,7 @@ function recomputeWinWithSelection(gameId, side, selected){
   const dproj = projAway - projHome;
   const winAway = 1.0/(1.0 + Math.exp(-(dproj) - sVal));
   const winHome = 1.0 - winAway;
-  console.log('[recompute]', side, 'team:', team, '| TeamSum:', teamSum.toFixed(3), '| ProjAway:', projAway.toFixed(3), '| ProjHome:', projHome.toFixed(3), '| dProj:', dproj.toFixed(3), '| WinAway:', (winAway*100).toFixed(1) + '%');
+  console.log('[recompute-fallback]', side, 'team:', team, '| WinAway:', (winAway*100).toFixed(1) + '%');
   window._winOverrides[gameId] = { away: winAway, home: winHome };
   const tableGames = Object.values(window._currentGamesById);
   renderTable(tableGames);
