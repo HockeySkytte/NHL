@@ -119,6 +119,7 @@ pub struct Model1SeasonSplit {
 
 #[derive(Debug, Clone, Default)]
 pub struct SkaterStateRow {
+    pub season: String,
     pub pos2: String,
     pub team: String,
     pub n_games: i64,
@@ -147,6 +148,7 @@ pub struct SkaterStateRow {
 
 #[derive(Debug, Clone, Default)]
 pub struct GoalieStateRow {
+    pub season: String,
     pub team: String,
     pub career_sa: f64,
     pub sa: f64,
@@ -159,6 +161,7 @@ pub struct GoalieStateRow {
 
 #[derive(Debug, Clone, Default)]
 pub struct TeamStateRow {
+    pub season: String,
     pub team: String,
     pub game_date: String,
     pub arena_team: String,
@@ -260,10 +263,12 @@ pub struct V2Bundle {
     pub m3_goalies: HashMap<i64, Model3ProjRow>,
     /// NHL 20252026 Model 1 season breakdowns keyed by NHL API `player_id`.
     pub m1_seasons: HashMap<i64, Model1SeasonSplit>,
-    /// NHL 20252026 rolling EMA states keyed by NHL API `player_id`.
+    /// Live NHL 20262027 Model 1 season breakdowns (when available) keyed by NHL API `player_id`.
+    pub m1_live_2627: HashMap<i64, Model1SeasonSplit>,
+    /// NHL rolling EMA states (prefers live 20262027, falls back to 20252026) keyed by NHL API `player_id`.
     pub skater_states: HashMap<i64, SkaterStateRow>,
     pub goalie_states: HashMap<i64, GoalieStateRow>,
-    /// Latest post-game team states (NHL 20252026) keyed by team abbrev.
+    /// Latest post-game team states (prefers live 20262027, falls back to 20252026) keyed by team abbrev.
     pub team_states: HashMap<String, TeamStateRow>,
     pub m2_params: Option<Model2Params>,
 }
@@ -304,7 +309,7 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
     let t0 = std::time::Instant::now();
 
     let f_bios = filters(&[("nhl_api_player_id", "not.is.null")]);
-    let f_nhl_25 = filters(&[("league", "eq.NHL"), ("season", "eq.20252026")]);
+    let f_nhl_s = filters(&[("league", "eq.NHL"), ("season", "in.(20252026,20262027)")]);
     let f_nhl = filters(&[("league", "eq.NHL")]);
 
     let (bios_rows, m3_rows, m1_rows, sk_rows, gk_rows, tgs_rows, params_rows) = tokio::join!(
@@ -316,23 +321,23 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
         ),
         sb.read(
             "v2_model1_player_seasons",
-            "playerid,gp,toi,toi_5v5,toi_5v5_4v4,toi_5v4,toi_5v3_4v3,toi_sh,toi_3v3,event_playdriving,event_pd_ev,event_pd_5v4,event_pd_5v3_4v3,event_pd_sh,event_pd_3v3,preventative_def_5v5,season_playdriving,penalties_value,ixg,goals,gax,total_value",
-            Some(&f_nhl_25), None, None, 0
+            "season,playerid,gp,toi,toi_5v5,toi_5v5_4v4,toi_5v4,toi_5v3_4v3,toi_sh,toi_3v3,event_playdriving,event_pd_ev,event_pd_5v4,event_pd_5v3_4v3,event_pd_sh,event_pd_3v3,preventative_def_5v5,season_playdriving,penalties_value,ixg,goals,gax,total_value",
+            Some(&f_nhl_s), None, None, 0
         ),
         sb.read(
             "v2_model2_skater_states",
-            "playerid,team,pos2,n_games,career_toi,toi_ev,ev_off,ev_def,toi_pp,pp_pd,toi_pk,pk_pd,toi_all,gax,pen,ema_toi_ev,ema_toi_pp,ema_toi_pk,prior_rapm_off,prior_rapm_def,prior_rapm_toi,prior_rapm_pp,prior_rapm_pp_toi,prior_rapm_pk,prior_rapm_pk_toi",
-            Some(&f_nhl_25), None, None, 0
+            "season,playerid,team,pos2,n_games,career_toi,toi_ev,ev_off,ev_def,toi_pp,pp_pd,toi_pk,pk_pd,toi_all,gax,pen,ema_toi_ev,ema_toi_pp,ema_toi_pk,prior_rapm_off,prior_rapm_def,prior_rapm_toi,prior_rapm_pp,prior_rapm_pp_toi,prior_rapm_pk,prior_rapm_pk_toi",
+            Some(&f_nhl_s), None, Some("season.asc"), 0
         ),
         sb.read(
             "v2_model2_goalie_states",
-            "playerid,team,career_sa,sa,gsax_on,form_sa,form_gsax,last_day_ord,starts_season",
-            Some(&f_nhl_25), None, None, 0
+            "season,playerid,team,career_sa,sa,gsax_on,form_sa,form_gsax,last_day_ord,starts_season",
+            Some(&f_nhl_s), None, Some("season.asc"), 0
         ),
         sb.read(
             "v2_model2_team_game_states",
-            "team,game_date,gameid,arena_team,elo_post,td_poss_off_post,td_poss_def_post,td_xg_off_post,td_xg_def_post,td_ev_xg_off_post,td_ev_xg_def_post,td_slot_off_post,td_slot_def_post,td_corsi_off_post,td_corsi_def_post,td_goals_off_post,td_goals_def_post,td_pp_xg60_post,td_pk_xg60_post,td_pen_net_post,bu_ev_pd_pre,bu_ev_off_pre,bu_ev_def_pre,bu_rapm_off_pre,bu_rapm_def_pre,bu_gax_pre,bu_pp_pre,bu_pk_pre,bu_pen_pre,bu_rookie_share_pre,team_avg_roster_str_post,team_avg_goalie_gsax_post",
-            Some(&f_nhl_25), None, Some("game_date.desc,gameid.desc"), 0
+            "season,team,game_date,gameid,arena_team,elo_post,td_poss_off_post,td_poss_def_post,td_xg_off_post,td_xg_def_post,td_ev_xg_off_post,td_ev_xg_def_post,td_slot_off_post,td_slot_def_post,td_corsi_off_post,td_corsi_def_post,td_goals_off_post,td_goals_def_post,td_pp_xg60_post,td_pk_xg60_post,td_pen_net_post,bu_ev_pd_pre,bu_ev_off_pre,bu_ev_def_pre,bu_rapm_off_pre,bu_rapm_def_pre,bu_gax_pre,bu_pp_pre,bu_pk_pre,bu_pen_pre,bu_rookie_share_pre,team_avg_roster_str_post,team_avg_goalie_gsax_post",
+            Some(&f_nhl_s), None, Some("game_date.desc,gameid.desc"), 0
         ),
         sb.read("v2_model2_params", "league,params_json", Some(&f_nhl), None, None, 1),
     );
@@ -397,37 +402,42 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
     }
 
     let mut m1_seasons: HashMap<i64, Model1SeasonSplit> = HashMap::new();
+    let mut m1_live_2627: HashMap<i64, Model1SeasonSplit> = HashMap::new();
     for r in m1_rows.unwrap_or_default() {
         let slq = safe_int(r.get("playerid")).unwrap_or(0);
         let Some(&nhl_id) = slq_to_nhl.get(&slq) else { continue };
-        m1_seasons.insert(
-            nhl_id,
-            Model1SeasonSplit {
-                gp: safe_int(r.get("gp")).unwrap_or(0),
-                toi: fv(&r, "toi"),
-                toi_5v5: fv(&r, "toi_5v5"),
-                toi_ev: fv(&r, "toi_5v5_4v4"),
-                toi_5v4: fv(&r, "toi_5v4"),
-                toi_5v3_4v3: fv(&r, "toi_5v3_4v3"),
-                toi_sh: fv(&r, "toi_sh"),
-                toi_3v3: fv(&r, "toi_3v3"),
-                event_playdriving: fv(&r, "event_playdriving"),
-                event_pd_ev: fv(&r, "event_pd_ev"),
-                event_pd_5v4: fv(&r, "event_pd_5v4"),
-                event_pd_5v3_4v3: fv(&r, "event_pd_5v3_4v3"),
-                event_pd_sh: fv(&r, "event_pd_sh"),
-                event_pd_3v3: fv(&r, "event_pd_3v3"),
-                preventative_def_5v5: fv(&r, "preventative_def_5v5"),
-                season_playdriving: fv(&r, "season_playdriving"),
-                penalties_value: fv(&r, "penalties_value"),
-                ixg: fv(&r, "ixg"),
-                goals: fv(&r, "goals"),
-                gax: fv(&r, "gax"),
-                total_value: fv(&r, "total_value"),
-            },
-        );
+        let s_str = str_value(r.get("season"));
+        let split = Model1SeasonSplit {
+            gp: safe_int(r.get("gp")).unwrap_or(0),
+            toi: fv(&r, "toi"),
+            toi_5v5: fv(&r, "toi_5v5"),
+            toi_ev: fv(&r, "toi_5v5_4v4"),
+            toi_5v4: fv(&r, "toi_5v4"),
+            toi_5v3_4v3: fv(&r, "toi_5v3_4v3"),
+            toi_sh: fv(&r, "toi_sh"),
+            toi_3v3: fv(&r, "toi_3v3"),
+            event_playdriving: fv(&r, "event_playdriving"),
+            event_pd_ev: fv(&r, "event_pd_ev"),
+            event_pd_5v4: fv(&r, "event_pd_5v4"),
+            event_pd_5v3_4v3: fv(&r, "event_pd_5v3_4v3"),
+            event_pd_sh: fv(&r, "event_pd_sh"),
+            event_pd_3v3: fv(&r, "event_pd_3v3"),
+            preventative_def_5v5: fv(&r, "preventative_def_5v5"),
+            season_playdriving: fv(&r, "season_playdriving"),
+            penalties_value: fv(&r, "penalties_value"),
+            ixg: fv(&r, "ixg"),
+            goals: fv(&r, "goals"),
+            gax: fv(&r, "gax"),
+            total_value: fv(&r, "total_value"),
+        };
+        if s_str == "20262027" {
+            m1_live_2627.insert(nhl_id, split);
+        } else {
+            m1_seasons.insert(nhl_id, split);
+        }
     }
 
+    // Because `sk_rows` is ordered `season.asc`, live 20262027 overwrites 20252026 automatically!
     let mut skater_states: HashMap<i64, SkaterStateRow> = HashMap::new();
     for r in sk_rows.unwrap_or_default() {
         let slq = safe_int(r.get("playerid")).unwrap_or(0);
@@ -435,6 +445,7 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
         skater_states.insert(
             nhl_id,
             SkaterStateRow {
+                season: str_value(r.get("season")),
                 pos2: str_value(r.get("pos2")).to_uppercase(),
                 team: str_value(r.get("team")).to_uppercase(),
                 n_games: safe_int(r.get("n_games")).unwrap_or(0),
@@ -470,6 +481,7 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
         goalie_states.insert(
             nhl_id,
             GoalieStateRow {
+                season: str_value(r.get("season")),
                 team: str_value(r.get("team")).to_uppercase(),
                 career_sa: fv(&r, "career_sa"),
                 sa: fv(&r, "sa"),
@@ -492,6 +504,7 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
         team_states.insert(
             tm.clone(),
             TeamStateRow {
+                season: str_value(r.get("season")),
                 team: tm,
                 game_date: str_value(r.get("game_date")),
                 arena_team: str_value(r.get("arena_team")).to_uppercase(),
@@ -549,6 +562,7 @@ async fn load_v2_bundle_inner(sb: &SbClient) -> Option<Arc<V2Bundle>> {
         m3_skaters,
         m3_goalies,
         m1_seasons,
+        m1_live_2627,
         skater_states,
         goalie_states,
         team_states,
@@ -681,17 +695,31 @@ pub fn build_model3_player_projections_json(
         };
         let toi_tot = (toi_ev + toi_pp + toi_pk).max(6.0);
 
-        // Total 2026/27 projected goal impact per game from Model 3 Season_PD/60!
-        let total_pd_game = m3.proj_season_pd_60_t1_p50 * (toi_tot / 60.0);
+        // Blend preseason 2026/27 Model 3 prior with live 2026/27 in-season Model 1 performance
+        // as each player accumulates ice time (Empirical Bayes prior_toi = 600 min, ~35 games = 50/50!).
+        let m1_live = bundle.m1_live_2627.get(&pid).filter(|m| m.toi > 1.0);
+        let (blended_pd_60, blend_weight_in_season, live_gp) = if let Some(m26) = m1_live {
+            let live_pd_60 = (m26.season_playdriving / m26.toi) * 60.0;
+            let w_in = (m26.toi / (m26.toi + 600.0)).clamp(0.0, 0.75);
+            (
+                (1.0 - w_in) * m3.proj_season_pd_60_t1_p50 + w_in * live_pd_60,
+                w_in,
+                m26.gp,
+            )
+        } else {
+            (m3.proj_season_pd_60_t1_p50, 0.0, 0)
+        };
+        let total_pd_game = blended_pd_60 * (toi_tot / 60.0);
 
-        // Decompose into EVO / EVD / PP / SH / GAx using Model 1 2025/26 proportions (or clean default for rookies)
-        let (evo, evd, pp_raw, sh_raw, gax_g, pd_3v3) = if let Some(m1) = bundle.m1_seasons.get(&pid) {
+        // Prefer live 2026/27 Model 1 splits (blended w/ 2025/26 when early), else 2025/26 splits, else Model 3 NHLe
+        let m1_ref = m1_live.or_else(|| bundle.m1_seasons.get(&pid));
+        let (evo, evd, pp_raw, sh_raw, gax_g, pd_3v3) = if let Some(m1) = m1_ref {
             let gp_f = (m1.gp.max(1)) as f64;
             let raw_ev_tot = (m1.event_pd_ev + m1.preventative_def_5v5) / gp_f;
             let raw_pp = (m1.event_pd_5v4 + m1.event_pd_5v3_4v3) / gp_f;
             let raw_sh = m1.event_pd_sh / gp_f;
             let raw_3v3 = m1.event_pd_3v3 / gp_f;
-            // Shrink raw component deltas smoothly so their sum matches Model 3 `total_pd_game`!
+            // Shrink raw component deltas smoothly so their sum matches blended `total_pd_game`!
             let raw_sum = raw_ev_tot + raw_pp + raw_sh + raw_3v3;
             let shift = total_pd_game - raw_sum;
             let ev_adj = raw_ev_tot + 0.80 * shift;
@@ -716,8 +744,14 @@ pub fn build_model3_player_projections_json(
             } else {
                 (ev_adj * 0.60, ev_adj * 0.40)
             };
-            // Heavily regressed finishing (GAx/game shrunk by prior 1800 min!)
-            let gax_eb = (m1.gax / (m1.toi + 1800.0)) * toi_tot;
+            // Heavily regressed finishing (combine live 2026/27 + 2025/26 GAx shrunk by prior 1800 min!)
+            let (gax_num, gax_toi) = match (m1_live, bundle.m1_seasons.get(&pid)) {
+                (Some(a), Some(b)) => (a.gax + 0.55 * b.gax, a.toi + 0.55 * b.toi),
+                (Some(a), None) => (a.gax, a.toi),
+                (None, Some(b)) => (0.55 * b.gax, 0.55 * b.toi),
+                (None, None) => (0.0, 0.0),
+            };
+            let gax_eb = (gax_num / (gax_toi + 1800.0)) * toi_tot;
             (off_frac, def_frac, pp_adj, sh_adj, gax_eb, raw_3v3)
         } else {
             // Rookie from NCAA/OHL/WHL/QMJHL/USHL -> pure Model 3 NHLe breakdown!
@@ -727,6 +761,7 @@ pub fn build_model3_player_projections_json(
             let (of, df) = if pos2 == "D" { (0.45, 0.55) } else { (0.65, 0.35) };
             (ev_part * of, ev_part * df, pp_part, sh_part, 0.0, 0.0)
         };
+        let _ = (blend_weight_in_season, live_gp);
 
         // Per-game expected Goals / A1 / A2 from Model 3 `proj_pts_82_t1_p50`
         let pts_pg = (m3.proj_pts_82_t1_p50 / 82.0).max(0.0);
@@ -792,7 +827,14 @@ pub fn build_model3_player_projections_json(
             .map(|s| s.trim().to_uppercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| if m3.league == "NHL" { m3.team.clone() } else { String::new() });
-        let gsax_per_game = m3.proj_gsax_on_60_t1_p50;
+        // Blend preseason Model 3 GSAx/60 prior with live 2026/27 goalie rolling GSAx form when available
+        let gsax_per_game = if let Some(gs) = bundle.goalie_states.get(&pid).filter(|g| g.season == "20262027" && g.sa > 1.0) {
+            let live_gsax_game = (gs.gsax_on / gs.sa) * 30.0;
+            let w_g = (gs.sa / (gs.sa + 950.0)).clamp(0.0, 0.65);
+            (1.0 - w_g) * m3.proj_gsax_on_60_t1_p50 + w_g * live_gsax_game
+        } else {
+            m3.proj_gsax_on_60_t1_p50
+        };
         out.push(json!({
             "player_id": pid,
             "name": m3.player,
@@ -931,9 +973,6 @@ pub fn evaluate_lineup_v2(
     let params = bundle.m2_params.as_ref();
     let fc = params.map(|p| &p.feat_cfg).cloned().unwrap_or_default();
     let ts = bundle.team_states.get(&team.to_uppercase());
-    let carry = if apply_offseason_carry { fc.skater_season_carry } else { 1.0 };
-    let carry_gax = if apply_offseason_carry { fc.skater_gax_season_carry } else { 1.0 };
-    let carry_gk = if apply_offseason_carry { fc.goalie_season_carry } else { 1.0 };
 
     let (bu_ev_pd, bu_ev_off, bu_ev_def, bu_rapm_off, bu_rapm_def, bu_gax, bu_pp, bu_pk, bu_pen, bu_rookie_share, bu_roster_delta) =
         if skaters.is_empty() {
@@ -959,16 +998,19 @@ pub fn evaluate_lineup_v2(
 
             for (pid, pos2) in skaters {
                 if let Some(st) = bundle.skater_states.get(pid) {
-                    let t_ev = st.toi_ev * carry;
-                    let e_off = st.ev_off * carry;
-                    let e_def = st.ev_def * carry;
-                    let t_pp = st.toi_pp * carry;
-                    let pp_pd = st.pp_pd * carry;
-                    let t_pk = st.toi_pk * carry;
-                    let pk_pd = st.pk_pd * carry;
-                    let t_all = st.toi_all * carry_gax;
-                    let gax = st.gax * carry_gax;
-                    let pen = st.pen * carry;
+                    // Only apply offseason carryover if this player's latest state is still from 20252026
+                    let sk_carry = if apply_offseason_carry && st.season != "20262027" { fc.skater_season_carry } else { 1.0 };
+                    let sk_carry_gax = if apply_offseason_carry && st.season != "20262027" { fc.skater_gax_season_carry } else { 1.0 };
+                    let t_ev = st.toi_ev * sk_carry;
+                    let e_off = st.ev_off * sk_carry;
+                    let e_def = st.ev_def * sk_carry;
+                    let t_pp = st.toi_pp * sk_carry;
+                    let pp_pd = st.pp_pd * sk_carry;
+                    let t_pk = st.toi_pk * sk_carry;
+                    let pk_pd = st.pk_pd * sk_carry;
+                    let t_all = st.toi_all * sk_carry_gax;
+                    let gax = st.gax * sk_carry_gax;
+                    let pen = st.pen * sk_carry;
                     let is_rk = if st.career_toi < fc.rookie_toi_threshold { 1.0 } else { 0.0 };
                     let rk_pen = if is_rk > 0.5 { fc.rookie_ev_prior_60 } else { 0.0 };
 
@@ -1080,10 +1122,11 @@ pub fn evaluate_lineup_v2(
     let avg_g_team = ts.map(|t| t.team_avg_goalie_gsax_post).unwrap_or(0.0);
     let (bu_goalie_gsax, bu_goalie_rookie) = if let Some(gpid) = goalie_pid {
         if let Some(gs) = bundle.goalie_states.get(&gpid) {
+            let gk_c = if apply_offseason_carry && gs.season != "20262027" { fc.goalie_season_carry } else { 1.0 };
             let is_rk = if gs.career_sa < fc.goalie_rookie_sa_threshold { 1.0 } else { 0.0 };
             let pr_rate = if is_rk > 0.5 { fc.goalie_rookie_gsax_per_sa } else { 0.0 };
-            let sa_eff = gs.sa * carry_gk;
-            let gsax_eff = gs.gsax_on * carry_gk;
+            let sa_eff = gs.sa * gk_c;
+            let gsax_eff = gs.gsax_on * gk_c;
             let eb = ((gsax_eff + fc.goalie_prior_sa * pr_rate) / (sa_eff + fc.goalie_prior_sa)) * avg_sa;
             (eb, is_rk)
         } else if let Some(m3g) = bundle.m3_goalies.get(&gpid) {
@@ -1238,12 +1281,17 @@ pub fn score_matchup_v2(
 
     let th_raw = bundle.team_states.get(&ht);
     let ta_raw = bundle.team_states.get(&at);
-    let ec = if apply_offseason_carry { fc.elo_carry_nhl } else { 1.0 };
-    let tc = if apply_offseason_carry { fc.td_carry_nhl } else { 1.0 };
+    // Apply offseason carry per team ONLY when that team's latest state is still from prior season!
+    let ec_for = |r: Option<&TeamStateRow>| -> f64 {
+        if apply_offseason_carry && r.map(|t| t.season.as_str()) != Some("20262027") { fc.elo_carry_nhl } else { 1.0 }
+    };
+    let tc_for = |r: Option<&TeamStateRow>| -> f64 {
+        if apply_offseason_carry && r.map(|t| t.season.as_str()) != Some("20262027") { fc.td_carry_nhl } else { 1.0 }
+    };
 
-    let elo_h = th_raw.map(|t| 1500.0 + ec * (t.elo_post - 1500.0)).unwrap_or(1500.0);
-    let elo_a = ta_raw.map(|t| 1500.0 + ec * (t.elo_post - 1500.0)).unwrap_or(1500.0);
-    let td = |r: Option<&TeamStateRow>, f: fn(&TeamStateRow) -> f64| r.map(f).unwrap_or(0.0) * tc;
+    let elo_h = th_raw.map(|t| 1500.0 + ec_for(th_raw) * (t.elo_post - 1500.0)).unwrap_or(1500.0);
+    let elo_a = ta_raw.map(|t| 1500.0 + ec_for(ta_raw) * (t.elo_post - 1500.0)).unwrap_or(1500.0);
+    let td = |r: Option<&TeamStateRow>, f: fn(&TeamStateRow) -> f64| r.map(f).unwrap_or(0.0) * tc_for(r);
 
     // Travel & timezone from previous arena to home arena
     let cur_arena = mp.arenas.get(&ht).copied().unwrap_or((43.0, -79.0, -5.0));
@@ -1510,24 +1558,32 @@ pub async fn load_player_trend_v2(
     let bundle = load_v2_bundle(state).await?;
     let &slq_id = bundle.nhl_to_slq.get(&nhl_player_id)?;
 
-    // Moncton DB currently holds games through 20252026; for 20262027 show the latest
-    // completed NHL season trajectory (20252026) so the player card trend stays populated.
-    let target_s = if season >= 20262027 { 20252026 } else { season };
-    let fmap = filters(&[
-        ("league", "eq.NHL"),
-        ("season", &format!("eq.{target_s}")),
-        ("playerid", &format!("eq.{slq_id}")),
-    ]);
-    let rows = sb
-        .read(
-            "v2_model1_player_games",
-            "gameid,game_date,player,team,position2,toi,event_playdriving,ev_pd,pp_pd,pk_pd,penalties_value,gax,total_value_game,ui_defensive",
-            Some(&fmap),
-            None,
-            Some("game_date.asc,gameid.asc"),
-            0,
-        )
-        .await?;
+    // Prefer live requested season (e.g. 20262027) first; fall back to 20252026 only if 0 games played yet.
+    let mut target_s = season;
+    let query_season = |s: i64| {
+        let fmap = filters(&[
+            ("league", "eq.NHL"),
+            ("season", &format!("eq.{s}")),
+            ("playerid", &format!("eq.{slq_id}")),
+        ]);
+        async move {
+            sb.read(
+                "v2_model1_player_games",
+                "gameid,game_date,player,team,position2,toi,event_playdriving,ev_pd,pp_pd,pk_pd,penalties_value,gax,total_value_game,ui_defensive",
+                Some(&fmap),
+                None,
+                Some("game_date.asc,gameid.asc"),
+                0,
+            )
+            .await
+            .unwrap_or_default()
+        }
+    };
+    let mut rows = query_season(target_s).await;
+    if rows.is_empty() && target_s >= 20262027 {
+        target_s = 20252026;
+        rows = query_season(target_s).await;
+    }
     if rows.is_empty() {
         return None;
     }
